@@ -20,6 +20,7 @@ two clients — a GitHub Actions **git-sync** job and an **Obsidian plugin** —
 - **Change delivery (adaptive polling as built; MQTT push proposed):**
   [Change Notification Design.md](Change%20Notification%20Design.md) — IMPLEMENTATION.md §4.9a is the
   shipped half.
+- **Unload (per-device cloud-only folders, proposed):** [Unload Design.md](Unload%20Design.md).
 - **Backups (external drive + B2 + Google Drive, restic, restore/DR):** [BACKUP.md](BACKUP.md) —
   design + runbook; tooling in `scripts/backup/` and `templates/s3-backup.yml`.
 - **Top-level tour:** [README.md](README.md).
