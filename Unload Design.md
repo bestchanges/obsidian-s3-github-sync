@@ -1,7 +1,12 @@
 # Unload — per-device cloud-only folders (design)
 
-> Status: **proposal**, not built. Plugin-only: git-sync, the MCP server and the protocol in
-> `packages/core` do not change. References like §4.7 point into [IMPLEMENTATION.md](IMPLEMENTATION.md).
+> Status: **implemented** (plugin 0.49). As-built reference: IMPLEMENTATION.md §4.7.2. Plugin-only:
+> git-sync, the MCP server and the protocol in `packages/core` do not change. References like §4.7
+> point into [IMPLEMENTATION.md](IMPLEMENTATION.md).
+>
+> Decisions taken after review (§14): subfolders can be kept inside an unloaded folder, with
+> gitignore syntax (§3a); notes created in an unloaded folder stay on the device; the size cap and
+> Unload share one "cloud-only" concept and index (§6).
 
 ## 1. Problem
 
@@ -50,6 +55,37 @@ Lessons:
 A file in an unloaded folder is **resident** if it is on this device and tracked in `state.files`.
 Unloading evicts the resident files; afterwards a file becomes resident again only because the user
 created, moved in or downloaded it.
+
+## 3a. Rule syntax (borrowed from `.gitignore`)
+
+Stored per device as `unloadRules: string[]`, one folder per line:
+
+```gitignore
+# phone — comments go on their own line, as in git
+health/diary
+wiki
+!wiki/питание
+diary/*/attachments
+```
+
+`health/diary` unloads that folder (a trailing `/` is optional), `wiki` unloads `wiki/…`,
+`!wiki/питание` keeps that subfolder on the device, and in `diary/*/attachments` `*` matches one path
+segment (`**` matches any number).
+
+- **Last matching rule wins**, as in git, so an exception comes after the rule it carves out of.
+- Patterns are **anchored at the vault root** (as if every line started with `/` in git). An
+  unanchored `attachments` = "any folder of that name anywhere" is a foot-gun when the effect is
+  deleting local copies.
+- **Unlike git, `!` re-includes a folder inside an unloaded parent.** Git can't re-include a file
+  whose parent directory is excluded, because it never descends into it. We evaluate every path
+  against every rule, so `wiki` + `!wiki/питание` does what it says.
+- Folders only: a rule matches the paths *inside* the folder, never a file of the same name.
+- Matching is by node identity (`canonicalKey`: case-insensitive, NFC).
+
+The folder menu writes these lines for you. **Unload**/**Load** on a folder sets its whole subtree:
+it drops the rules *inside* that folder and appends one line only if it's still needed. Load on
+`wiki/питание` inside an unloaded `wiki` appends `!wiki/питание`; Load on `wiki` just removes the
+`wiki` line. Hand-written wildcard rules are never touched by the menu.
 
 ## 4. The core rule
 
@@ -112,8 +148,12 @@ interface CompactState {
 - It's a *hint*, never authority. Load and Download always confirm against the live remote state, and
   a lost or corrupt `c` is simply rebuilt on the next Unload or Load.
 
-Later, the same index could also list files skipped by the size cap. Then "cloud-only files" becomes
-one concept and force-download (§4.7.1) resolves against it. That's out of scope here.
+**The size cap is part of the same concept** (decided in review). A file skipped for being over the
+cap goes into the same index, so the collision guard (§7.2) and the name lookup (§7.3) cover it too.
+That closes the same overwrite hole for big files. The residency rule applies to the cap as well. A
+file this device already holds is kept current even if it grows past the cap. Before this change it
+went stale, and its next local edit was pushed over the newer remote version unmerged, the same lost
+update §4 rules out.
 
 ## 7. The three hard questions
 
@@ -146,10 +186,9 @@ entry, i.e. the existing machinery decides:
 
 - **text note** → `unionMerge("", local, remote)`. Both contents are kept and the merged file is
   uploaded. This is exactly what happens today when two devices create the same note concurrently.
-- **binary / config** → freshest-wins (§4.8). The losing side stays reachable through version history
-  (§4.12). We **deviate** from today's rule here, since the user didn't know a cloud copy existed: the
-  local file is renamed to `<name> (conflict <deviceId>).<ext>`, the cloud file is downloaded, and both
-  are kept. This is Dropbox's rule (§2, lesson 3).
+- **binary / config** → we **deviate** from the normal freshest-wins rule (§4.8), since the user didn't
+  know a cloud copy existed. The local file is saved as `<name> (conflict <deviceId>).<ext>`, the cloud
+  file is downloaded to its own path, and both are kept. This is Dropbox's rule (§2, lesson 3).
 
 Either way the file is resident afterwards, and a Notice explains: *"«2026-12-20» already existed in
 the cloud copy of unloaded folder `diary/` — merged."*
@@ -206,13 +245,15 @@ Runs as one **serialized engine cycle** (a new `unloadPrefixes` field on the req
    state has already been published.
 4. **Build the cloud-only index** for the prefix from `loadRemoteState`. If offline, seed it from the
    evicted entries' own state.
-5. **Persist the prefix** to `unloadedFolders` in `data.json` and the index to state, *before* any
-   delete, so a crash mid-way leaves "unloaded, some files still present". That state is consistent:
-   those files are still tracked, hence resident.
-6. **Evict.** For each file: delete its `state.files` entry **first**, then delete it through the Vault
-   API, inside the `applying` set. Even if the delete event slips past echo suppression, push then finds
-   no baseline and nothing on disk, which is a documented no-op (§4.4a). **No tombstone can be
-   produced**, whatever the ordering of events.
+5. **Persist the rule** to `unloadRules` in `data.json` first.
+6. **Forget, persist, then delete.** Drop the evictable files' `state.files` entries, put them in the
+   index, and **persist state before deleting any file**. Then delete each file inside the `applying`
+   set, re-checking its hash first (a file edited in that instant stays). This order is the safe one.
+   A crash after the persist leaves untracked files whose bytes match the index, and the collision
+   guard simply adopts them. The other order would leave state tracking files that are gone, which a
+   later offline scan would tombstone off every device. A delete event that slips past echo suppression
+   finds no baseline and nothing on disk, a documented no-op (§4.4a). **No tombstone can be produced**,
+   whatever the ordering of events.
 7. Remove now-empty subdirectories, but **keep the top folder** as an empty directory. It stays visible
    in the file explorer (with a badge, §9) and can be right-clicked to load back.
 8. Persist state and show a Notice: *"Unloaded `health/diary/`: 2 314 files, 41 MB freed, 3 kept."*
@@ -255,10 +296,12 @@ never syncs, §6). **Nobody should have to type paths**, though:
    keyed on the explorer's `data-path` attribute:
    `.nav-folder-title[data-path="health/diary"]::after { content: " ☁"; }`. No DOM patching, cheap,
    and it degrades to "no badge" if Obsidian changes its markup.
-6. **Settings tab:** a read-only list with a remove (✕ = Load back) button per entry, and the same
-   **Manage…** button. No text area: a typo'd prefix would silently do nothing. The existing
-   "Excluded folders" field gets its new label, "Local-only folders", so the two modes read as
-   opposites.
+6. **Settings tab:** the rules as a list with a ✕ per entry (✕ on an unload rule = Load back, on an
+   exception = remove it), plus the same **Manage…** button. The rules *as text* (for `!` exceptions
+   and wildcards) live in Manage → "Edit rules (advanced)" and are applied **on a button with a
+   confirmation, never per keystroke**, because applying a rule deletes local copies. The existing
+   "Excluded folders" field is renamed "Local-only folders (excluded)", so the two modes read as
+   opposites, and it now commits on blur.
 7. The sync summary Notice already reports `· N kept in cloud (over size limit)`. Unloaded skips are
    **not** counted there, because they're expected and would show up on every cycle.
 
@@ -337,11 +380,14 @@ both.
 
 ## 14. Open questions
 
-1. **Include rules inside an unloaded folder** ("unload `wiki/`, but keep `wiki/питание/`")? The
-   design supports it (the predicate becomes longest-prefix-wins over unload/keep entries), but v1
-   ships unload-only.
-2. **Auto-evict** newly created files once they're published, so an unloaded folder never refills?
-   Proposed default: no. A note you just wrote is one you're likely to reopen. Could be a
-   per-folder toggle later.
-3. Should **Unload** also be offered for files above the size cap, i.e. merge both into one
-   "cloud-only" concept and one index (§6)? Recommended as a follow-up.
+All three were settled in review:
+
+1. **Subfolders kept inside an unloaded folder:** yes, with `!` lines in gitignore syntax (§3a).
+2. **Auto-evict new notes:** no. Notes created on the device stay there. "Clear unloaded folders
+   again" in Manage evicts them on demand.
+3. **Size cap and Unload as one "cloud-only" concept:** yes. It's one index and one residency rule
+   (§6), and it fixes the stale-resident-file loss for the cap as well.
+
+Found during implementation and fixed alongside: when every entry of a pull was filtered out, the
+pull didn't advance the cursor, so a device re-listed the same deltas on every poll until it next
+pushed. It matters most for a device that unloads busy folders.
