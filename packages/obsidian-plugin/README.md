@@ -20,7 +20,12 @@ Two-way sync between an Obsidian vault and S3 (desktop **and** mobile), one leg 
   distribute across devices, minus a small per-device denylist (this plugin's own creds, workspace
   UI state, OS cruft).
 - **Per-device tuning** — download-size cap (default 10 MB, keeps mobile lean), poll interval,
-  transfer concurrency, excluded folders.
+  transfer concurrency, local-only (excluded) folders.
+- **Cloud-only folders (Unload)** — right-click a folder → *Unload from this device*: its files are
+  removed here and stay in the cloud, so a phone loads only the part of the vault it needs. Notes you
+  create there still sync; a new note that collides with a cloud-only one is merged, never
+  overwritten. gitignore-style rules (`wiki`, `!wiki/питание`) in *Manage cloud-only folders…*
+  ([Unload Design.md](../../Unload%20Design.md), [IMPLEMENTATION.md §4.7.2](../../IMPLEMENTATION.md)).
 - **Device identity & copy detection** — auto-minted writer id + machine fingerprint; a `data.json`
   copied to a new machine triggers a clean full resync instead of two devices sharing an id.
 - **One-click new-device setup** — *Export setup vault* bundles the plugin + connection settings into
@@ -31,8 +36,10 @@ Two-way sync between an Obsidian vault and S3 (desktop **and** mobile), one leg 
   richer source ([IMPLEMENTATION.md §2.9, §4.12](../../IMPLEMENTATION.md)). A **File recovery**
   snapshot is also taken before sync overwrites any local file, covering bytes that never reached S3.
 
-Commands: **Sync now**, **Export setup vault**, **Version history of this note**; file-menu entry
-*Version history (S3 sync)*; CLI `vault-s3-sync:history --path <path>`. A full resync lives only
+Commands: **Sync now**, **Export setup vault**, **Version history of this note**, **Unload this
+note's folder from this device**, **Load an unloaded folder back onto this device**, **Manage
+cloud-only folders…**, **Download linked files missing on this device**; file-menu entries
+*Version history (S3 sync)* and, on folders, *Unload from / Load onto this device (S3 sync)*; CLI `vault-s3-sync:history --path <path>`. A full resync lives only
 behind the warning-styled **Resync** button in settings — deliberately not a command (§4.5).
 Full settings and behavior: [IMPLEMENTATION.md §4.9](../../IMPLEMENTATION.md).
 

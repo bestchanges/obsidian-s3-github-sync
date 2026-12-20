@@ -756,8 +756,14 @@ the POC, which excluded `.obsidian` wholesale. Only a small **per-device denylis
   + its rotation backup, §4.11). Matched by the full `<selfDir>/…` path (basename set
   `SELF_DIR_EXCLUDED`) so **other** plugins' `data.json`/`sync.log` still sync;
 - `ALWAYS_EXCLUDED` prefixes: `.sync/`, `.git/`, `.github/`, `.sync-tool/`, `.trash/`;
-- user-configured `excludedFolders` (local-only until re-enabled; re-enabling is a scoped first-run
-  union merge).
+- user-configured `excludedFolders` (local-only). Re-enabling one runs the scoped catch-up
+  `fetchMissingFiles(removed)` (§4.7.2): the folder's remote files are older than the cursor, so no
+  ordinary pull would ever bring them, and files created there while it was excluded were invisible
+  to vault events. (Until 0.49 this sentence claimed "a scoped first-run union merge" that the code
+  did not do — re-enabled folders stayed empty until a full Resync.) The settings field commits on
+  blur, not per keystroke, since a removed entry now triggers a download.
+
+Unloaded folders (§4.7.2) are **not** part of `isExcluded`: they still upload.
 
 This denylist is kept in **lockstep** with git-sync's ignore set (§6) so neither leg tombstones what
 the other keeps — the failure mode that once deleted `.gitignore` from the repo.
@@ -765,9 +771,15 @@ the other keeps — the failure mode that once deleted `.gitignore` from the rep
 ## 4.7 Per-device download size limit
 
 `maxDownloadBytes` (from the `maxDownloadMB` setting; **default 10 MB**, `0` = unlimited) caps
-**downloads** on this device: in `applyRemote`, a clean/absent local file whose remote `size` exceeds
-the cap is **skipped before the GET** (checked against the manifest's size — no wasted bandwidth) and
-**not recorded**, so it's simply absent here, never mistaken for a deletion. Uploads are never capped
+**downloads** on this device: in `applyRemote`, a file this device does **not** hold whose remote
+`size` exceeds the cap is **skipped before the GET** (checked against the manifest's size — no wasted
+bandwidth), **not recorded**, and entered in the cloud-only index (§4.7.2), so it's simply absent
+here, never mistaken for a deletion.
+
+A **resident** file (tracked and on disk) is exempt, even if it grows past the cap. Until 0.49 it was
+skipped too and went stale — and since `push()` doesn't merge and the remote entry was by then behind
+the cursor, its next local edit was published over the newer remote version unmerged. The bytes
+already occupy the space, so keeping them current costs nothing new. Uploads are never capped
 — a large file authored on the device still syncs up. A locally-dirty file is exempt (it must be
 resolved and already occupies space). Skips are counted and surfaced in the verbose notice; raising
 the cap and running Resync fetches previously-skipped files. The setting lives in per-device
@@ -787,8 +799,64 @@ for wikilinks, then basename/suffix match with shortest-path tiebreak; tombstone
 fetches each clean/absent target **ignoring `maxDownloadBytes`**, recording it in state. Locally-dirty
 targets are left for normal reconcile; unmatched candidates are reported. The command surfaces a
 `downloaded N, M already present, K not found in cloud` notice. Because the fetched files are now
-tracked and present, they aren't re-uploaded; a later remote edit that's still over the cap is skipped
-as usual (the forced copy goes stale until the command is re-run), never deleted.
+tracked and present, they aren't re-uploaded, and — being resident — later remote edits keep them
+current, cap or not (§4.7). The command is now titled `Download linked files missing on this device`
+(same id, so hotkeys survive): it ignores unloaded folders as well as the cap, which makes it the way
+to pull just the notes a hub note links to.
+
+## 4.7.2 Unloaded (cloud-only) folders
+
+Design and rationale: [Unload Design.md](Unload%20Design.md). Per-device `unloadRules` (in
+`data.json`, never synced) name folders whose files this device keeps **in the cloud only**. Pure
+plugin feature — no protocol change, git-sync and the MCP server are unaffected.
+
+- **Rules** (`src/unload.ts`) are gitignore-style folder lines: `wiki` unloads `wiki/…`,
+  `!wiki/питание` keeps a subfolder, `*` = one segment, `**` = any; **last match wins**; anchored at
+  the vault root; matched by `canonicalKey` (case/NFC). Unlike git, `!` can re-include under an
+  unloaded parent. The config dir is never unloaded. The folder menu (`setFolderUnloaded`) sets a
+  whole subtree: it drops rules inside the folder and appends one only if still needed.
+- **Residency rule** — the invariant everything follows from: *for an unloaded path,
+  `state.files[path]` exists ⟺ the file is on this device.* `pull()` applies a remote entry under an
+  unloaded folder only if the path is tracked (any case/NFC form) or currently dirty (a new local file
+  that must be reconciled, not overwritten); every other entry goes to the cloud-only index. Resident
+  files sync both ways like any other — leaving them stale would reintroduce the unmerged-push loss
+  described in §4.7. New and edited local files always upload.
+- **Cloud-only index** (`SyncState.cloud`, persisted as `c` in `state.json.gz`:
+  `[hash, mtime, size, rev, s3VersionId?]`): live remote entries this device doesn't hold — unloaded
+  *or* over the cap. Maintained by pull (skip → upsert, tombstone → delete, `record()` → delete),
+  rebuilt wholesale (`refreshCloudIndex`) whenever a cycle loads the full remote state. Cleared by
+  Resync. A hint, never authority.
+- **Same-path collision guard** (`resolveCloudCollisions`, start of `push()`): a dirty path with no
+  baseline whose canonical key is in the index is reconciled before upload instead of replacing the
+  cloud copy — text: union merge with base `""` (`mergeWithCloudText`, reading the cloud copy from
+  *its* key, so case variants merge too); binary/config/oversized: keep both, local bytes as
+  `<name> (conflict <deviceId>).<ext>` (`keepBothCopies`). Identical bytes just adopt the baseline.
+- **Evict** (`evictUnloadedFiles` → cycle flag `evictUnloaded`): runs a normal pull + push first,
+  then removes each tracked file under an unloaded folder that is not dirty/renamed/being written and
+  whose disk hash equals its baseline (= provably in S3). The state entry is deleted **before** the
+  file, so a delete event, however late, finds no baseline and nothing on disk — a no-op, never a
+  tombstone. Empty subfolders are removed; the top unloaded folder stays. Files with unpublished
+  changes are reported as kept.
+- **Load / scoped catch-up** (`fetchMissingFiles(scanLocal)` → cycle flag `fetchMissing`): loads
+  the full remote state and runs every live, untracked, non-excluded, non-unloaded entry through
+  `applyRemote` (so the cap and conflict rules hold), rebuilds the index, and marks untracked local
+  files under `scanLocal` dirty. Shared by Load and excluded-folder re-enable. A yielding catch-up
+  carries both flags into its resume cycle.
+- **Cursor fix** (found here): `applyChunked` with nothing applicable (all entries own/excluded/
+  unloaded/unsafe) returned without advancing `lastSyncedRev`, so such a device re-listed the same
+  deltas every poll until it next pushed. It now takes `targetRev`.
+- **UI** (`src/unload-ui.ts`, `main.ts`): folder menu **Unload from / Load onto this device (S3
+  sync)**; commands *Unload this note's folder from this device* (offers each ancestor),
+  *Load an unloaded folder back onto this device*, *Manage cloud-only folders…* (per-rule cloud/
+  resident counts, Load back, Unload a folder… with a picker that includes folders only in the cloud,
+  "Clear unloaded folders again", and the rules as text, applied on a button); a confirm dialog with
+  file count and size; a ☁ badge after unloaded folder names via one injected stylesheet keyed on the
+  explorer's `data-path`; the rules listed in settings with ✕ per rule. On `create` of an **empty**
+  `.md` whose name matches a cloud-only note (an unresolved-link click), a modal offers *Download &
+  open it* (force-download, delete the empty stub, open the real note); a non-empty one only gets a
+  Notice. Folder rename/delete with cloud-only files inside shows a Notice that only this device's
+  files were affected. Nothing runs at startup beyond the O(rules) badge stylesheet; the `create`
+  check is skipped until layout is ready.
 
 ## 4.8 Conflict handling & mtime alignment (`applyRemote`)
 
@@ -891,14 +959,18 @@ new edit.
   device before the first sync, or to stop temporarily. Resuming (settings toggle or command) kicks
   an immediate sync and restarts polling.
 - **Settings tab**: **pause sync** (top), bucket, region, access key id, secret (password field),
-  key prefix, poll interval (≥ 5 s), excluded folders, **max download size (MB)**, device id, verbose
+  key prefix, poll interval (≥ 5 s), **cloud-only folders** (§4.7.2), local-only (excluded) folders,
+  **max download size (MB)**, device id, verbose
   toggle, **Resync everything** (warning), **Export setup vault** (CTA).
 - **Commands**: `Sync now`, `Pause/resume sync`,
   `Scan for external changes` (§4.4; runs the offline scan on demand — the only scan trigger on mobile),
   `Export setup vault (for a new device)`,
-  `Force download linked files of this note (ignore size limit)` (§4.7.1; active-note only),
+  `Download linked files missing on this device` (§4.7.1; active-note only),
+  `Unload this note's folder from this device`, `Load an unloaded folder back onto this device`,
+  `Manage cloud-only folders…` (§4.7.2),
   `Version history of this note` (§4.12; active-note only).
-- **File menu**: `Version history (S3 sync)` on any synced file (§4.12).
+- **File menu**: `Version history (S3 sync)` on any synced file (§4.12); on a folder,
+  `Unload from this device (S3 sync)` / `Load onto this device (S3 sync)` (§4.7.2).
 - **CLI**: `vault-s3-sync:history --path <path> [--total]` (§4.12).
 - **Polling**: one `LIST` per tick, on the adaptive schedule below. Once the vault index is ready,
   startup does a bare remote **pull** first (fast — cloud changes land in seconds), then starts polling.
@@ -1378,6 +1450,7 @@ The two legs must agree exactly: if one syncs a file the other tombstones, they 
 | `.git/`, `.github/`, `.sync/`, `.sync-tool/` | excluded | excluded | repo/tool infrastructure |
 | files `> 25 MB` | download-capped per device (§4.7) | S3-only (`GIT_MAX_FILE_BYTES`) | keep repo/mobile lean |
 | user `excludedFolders` | excluded (local-only) | — | plugin-side opt-out |
+| user `unloadRules` | downloads suppressed per device for files it doesn't hold; resident files sync both ways; uploads always (§4.7.2) | — | keep mobile vaults lean |
 | `.s3syncignore` entries | — | GitHub-only | git-side opt-out |
 
 ---
@@ -1395,6 +1468,7 @@ The two legs must agree exactly: if one syncs a file the other tombstones, they 
 | `machineFingerprint` | recomputed | copy detection; never trusted from disk (mobile: `anchor:`, not the UA) |
 | `pollIntervalSec` | 15 | min 5. **Baseline** of the adaptive schedule, not a fixed rate (§4.9a) |
 | `excludedFolders` | `[]` | local-only until re-enabled |
+| `unloadRules` | `[]` | cloud-only folders, gitignore-style lines (§4.7.2) |
 | `maxDownloadMB` | **10** | 0 = no limit |
 | `verbose` | false | notice on every active cycle |
 | `mobileConcurrency` / `desktopConcurrency` | 8 / 50 | transfer parallelism |

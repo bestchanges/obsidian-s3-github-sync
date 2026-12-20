@@ -22,6 +22,7 @@ import {
   Tombstone,
   unionMerge,
 } from "@vault-sync/core";
+import { isUnloadedBy, parseUnloadRules, type UnloadRule } from "./unload";
 
 /** extensions we union-merge; everything else is last-writer-wins (§2.6 edge cases) */
 const TEXT_EXTS = new Set([
@@ -117,9 +118,19 @@ interface PendingPull {
   cycle: number;
 }
 
+/** A live remote file this device knows about but does not hold (Unload Design.md §6): skipped
+ * because its folder is unloaded here, or because it exceeds the per-device download cap. */
+export type CloudEntry = FileEntry & { rev: number };
+
 export interface SyncState {
   lastSyncedRev: number;
   files: Record<string, FileState>;
+  /** Cloud-only index: live remote entries that are NOT on this device (unloaded folder or over the
+   * download cap). A hint, never authority — maintained for free by pull (every entry it declines to
+   * apply lands here), rebuilt wholesale whenever a cycle loads the full remote state. Used to stop a
+   * new local file from silently replacing a cloud-only one (§7.2), to find cloud-only notes by name
+   * (§7.3), and for per-folder stats. Invariant: a path is never in both `files` and `cloud`. */
+  cloud?: Record<string, CloudEntry>;
 }
 
 /** What this device still owes S3: paths marked changed but not yet published, plus renames whose
@@ -197,12 +208,31 @@ export interface ForceDownloadResult {
   notFound: string[];
 }
 
+/** Outcome of evicting unloaded folders' files from this device (Unload Design.md §8.1). */
+export interface EvictResult {
+  evicted: number;
+  /** bytes removed from this device */
+  bytes: number;
+  /** resident files left in place because they hold changes not yet in S3 */
+  kept: string[];
+}
+
+/** Outcome of materializing every live remote file this device should hold but doesn't (§8.2). */
+export interface FetchMissingResult {
+  downloaded: number;
+  /** still cloud-only afterwards (unloaded, or over the download cap) */
+  cloudOnly: number;
+}
+
 export interface EngineOptions {
   deviceId: string;
   /** this plugin's own install dir (e.g. ".obsidian/plugins/vault-s3-sync") — its data.json holds
    * per-device creds and is never synced, while other plugins' data.json is. */
   selfDir: string;
   excludedFolders: string[];
+  /** Unload rules (gitignore-style folder lines, see unload.ts): folders whose files this device
+   * keeps in the cloud only. Download-side only — resident files and local edits sync as usual. */
+  unloadRules?: string[];
   concurrency: number;
   /** per-device download cap in bytes: remote files larger than this are NOT downloaded to this
    * device (they stay in the cloud), keeping mobile vaults small. 0 = no limit. Uploads are never
@@ -299,6 +329,15 @@ interface CycleReq {
    * the walk ran without the lock). Set only by scanForOfflineChanges; it replaces the in-cycle
    * scanOffline pre-scan for the deferred/manual path. */
   resolveMissing?: { known: Set<string> };
+  /** After push: drop resident, already-published files under unloaded folders from this device
+   * (Unload Design.md §8.1). */
+  evictUnloaded?: boolean;
+  /** Before push: download every live remote file that is neither tracked, excluded nor unloaded —
+   * the scoped catch-up a Load (or re-enabling an excluded folder) needs, since those files are older
+   * than the cursor and no incremental pull will ever list them (§8.2). `scanLocal` are folder
+   * prefixes whose untracked local files are marked dirty, so files created while a folder was
+   * excluded get published too. */
+  fetchMissing?: { scanLocal: string[] };
 }
 
 export class SyncEngine {
@@ -379,6 +418,10 @@ export class SyncEngine {
   // Result of the most recent forced-download cycle, read back by forceDownloadPaths() after the
   // cycle it queued has run. Only forced cycles set it; ordinary cycles leave it untouched.
   private forceResult: ForceDownloadResult | null = null;
+  private evictResult: EvictResult | null = null;
+  private fetchMissingResult: FetchMissingResult | null = null;
+  /** Compiled unload rules (see unload.ts); replaced wholesale by setUnloadRules(). */
+  private unloadRules: UnloadRule[] = [];
 
   /** show a Notice; gated by verbose unless force=true (errors/conflicts/user actions). Always
    * logged (a Notice is transient; the log persists). */
@@ -471,6 +514,7 @@ export class SyncEngine {
     private opts: EngineOptions,
   ) {
     this.bootstrap = opts.firstRun ?? false;
+    this.unloadRules = parseUnloadRules(opts.unloadRules ?? []);
     this.adoptedState = opts.adoptedForeignState ?? false;
     this.deferConflicts = opts.deferConflicts ?? false;
     // Swap in the progress-ticking wrapper once, here, so EVERY `this.storage.*` in the engine feeds
@@ -630,6 +674,25 @@ export class SyncEngine {
     if (SELF_DIR_EXCLUDED.has(base) && path === `${this.opts.selfDir}/${base}`) return true;
     const folders = [...ALWAYS_EXCLUDED, ...this.opts.excludedFolders.map((f) => f.replace(/\/?$/, "/"))];
     return folders.some((f) => path.startsWith(f));
+  }
+
+  /** Is this path inside a folder unloaded on this device? The config dir never is: the plugin's own
+   * code and every device's settings travel through it. Deliberately NOT part of isExcluded() — an
+   * unloaded path still uploads; only downloads of files this device doesn't hold are suppressed. */
+  isUnloaded(path: string): boolean {
+    if (this.unloadRules.length === 0 || this.isConfigPath(path)) return false;
+    return isUnloadedBy(this.unloadRules, path);
+  }
+
+  /** Swap the unload rules in place (no engine rebuild). Takes effect from the next cycle; the caller
+   * follows up with evictUnloadedFiles() / fetchMissingFiles() to move the bytes. */
+  setUnloadRules(lines: string[]): void {
+    this.unloadRules = parseUnloadRules(lines);
+  }
+
+  /** Read-only view of the cloud-only index (§6), for the plugin's UI. */
+  cloudOnlyFiles(): Readonly<Record<string, CloudEntry>> {
+    return this.state.cloud ?? {};
   }
 
   // ------------------------------------------------------------- dirty tracking
@@ -926,6 +989,44 @@ export class SyncEngine {
     return this.forceResult ?? { requested: candidates.length, downloaded: 0, upToDate: 0, notFound: [] };
   }
 
+  /** Remove resident files under unloaded folders from this device — only the ones whose bytes are
+   * already in S3 (Unload Design.md §8.1). Runs a full sync first so this device's own edits are
+   * published, then evicts. Never produces a tombstone. */
+  async evictUnloadedFiles(): Promise<EvictResult> {
+    this.evictResult = null;
+    await this.request({
+      resetCursor: false,
+      scanOffline: false,
+      scanConfig: false,
+      fullPull: false,
+      label: "unload",
+      announce: false,
+      force: true,
+      forcePaths: [],
+      evictUnloaded: true,
+    });
+    return this.evictResult ?? { evicted: 0, bytes: 0, kept: [] };
+  }
+
+  /** Download every live remote file this device should hold but doesn't — after a folder is loaded
+   * back, or an excluded folder re-enabled (§8.2, §12). `scanLocal`: folders whose untracked local
+   * files should be published (they were invisible to sync while excluded). */
+  async fetchMissingFiles(scanLocal: string[] = []): Promise<FetchMissingResult> {
+    this.fetchMissingResult = null;
+    await this.request({
+      resetCursor: false,
+      scanOffline: false,
+      scanConfig: false,
+      fullPull: false,
+      label: "load",
+      announce: false,
+      force: true,
+      forcePaths: [],
+      fetchMissing: { scanLocal },
+    });
+    return this.fetchMissingResult ?? { downloaded: 0, cloudOnly: Object.keys(this.state.cloud ?? {}).length };
+  }
+
   // ------------------------------------------------------------- sync cycle
   /** Request one reconcile cycle. Serialized: if a cycle is already running the request coalesces
    * into a single queued follow-up (so polls/edits can't pile up) and resolves when that cycle
@@ -1000,6 +1101,16 @@ export class SyncEngine {
               ]),
             }
           : undefined,
+      evictUnloaded: (base?.evictUnloaded ?? false) || (add.evictUnloaded ?? false),
+      fetchMissing:
+        base?.fetchMissing || add.fetchMissing
+          ? {
+              scanLocal: [
+                ...(base?.fetchMissing?.scanLocal ?? []),
+                ...(add.fetchMissing?.scanLocal ?? []),
+              ],
+            }
+          : undefined,
     };
   }
 
@@ -1017,6 +1128,9 @@ export class SyncEngine {
       announce: false,
       force: false,
       forcePaths: [],
+      // A yielded cycle never reached its post-pull steps; the resumed one must still do them.
+      evictUnloaded: req.evictUnloaded,
+      fetchMissing: req.fetchMissing,
     };
   }
 
@@ -1096,6 +1210,7 @@ export class SyncEngine {
     if (req.resetCursor) {
       this.state.lastSyncedRev = 0;
       this.state.files = {};
+      this.state.cloud = {};
       this.dirty.clear();
     }
     if (req.resolveMissing) await this.resolveMissing(req.resolveMissing.known, true);
@@ -1114,6 +1229,9 @@ export class SyncEngine {
     // Force-download runs before push so any files it fetches are recorded (never re-uploaded as
     // dirty) and so a delete-vs-edit re-push it triggers is flushed in the same cycle.
     if (req.forcePaths.length) this.forceResult = await this.forceDownload(seq, req.forcePaths);
+    if (req.fetchMissing && !partialPull) {
+      this.fetchMissingResult = await this.fetchMissing(seq, req.fetchMissing.scanLocal);
+    }
     // Revalidate the write baseline (§2.3). The pull above established what remote looked like when
     // it ran; everything push() decides — is this file changed? what is its merge base? which rev do
     // we claim? — is measured against that. A cycle that took a while (large changeset, slow link,
@@ -1135,6 +1253,12 @@ export class SyncEngine {
       }
       this.assertOwner(seq, req.label);
       await this.push(seq, req.label);
+      // Evict strictly AFTER push: everything this device authored under the folder is in S3 now,
+      // so the only files left un-evictable are ones edited mid-cycle (reported as kept).
+      if (req.evictUnloaded) {
+        this.assertOwner(seq, req.label);
+        this.evictResult = await this.evict(seq);
+      }
     }
     // Unfinished catch-up must not wait for the next poll — resuming it is this cycle's business.
     this.pendingResume = partialPull ? this.resumeReqFrom(req) : null;
@@ -1190,14 +1314,27 @@ export class SyncEngine {
       targetRev = deltas.at(-1)!.rev;
     }
 
-    const applicable = [...changed.entries()].filter(
-      ([path]) => !this.isExcluded(path) && this.isSafePath(path),
-    );
     // Index tracked paths by canonical identity so applyRemote can spot a node that already exists
     // locally under a DIFFERENT case/NFC form and rename the on-disk file to the winning name
     // (display-case propagation, §1.2a). Built once per pull, read-only during the concurrent apply.
     this.nodeIndex = new Map();
     for (const k of Object.keys(this.state.files)) this.nodeIndex.set(canonicalKey(k), k);
+    const applicable: [string, SnapshotEntry][] = [];
+    for (const [path, entry] of changed) {
+      if (this.isExcluded(path) || !this.isSafePath(path)) continue;
+      // Unloaded folder (Unload Design.md §4): apply only what this device HOLDS — a tracked
+      // (resident) file, or a new local file at the same path that must be reconciled with the cloud
+      // copy rather than overwrite it. Everything else stays in the cloud and goes to the index.
+      if (
+        this.isUnloaded(path) &&
+        !this.nodeIndex.has(canonicalKey(path)) &&
+        !this.dirty.has(path)
+      ) {
+        this.noteCloud(path, entry);
+        continue;
+      }
+      applicable.push([path, entry]);
+    }
     try {
       return await this.applyChunked(applicable, targetRev, seq);
     } finally {
@@ -1234,6 +1371,14 @@ export class SyncEngine {
       else byRev.set(rev, [item]);
     }
     const revs = [...byRev.keys()].sort((a, b) => a - b);
+    // Nothing applicable (every entry was this device's own, excluded, unloaded or unsafe): the
+    // journal still moved, so the cursor must too — otherwise every later poll re-lists the same
+    // deltas, a cost that grows until this device next pushes. Matters most for a device that
+    // unloads busy folders, which may go a long time receiving only changes it doesn't keep.
+    if (revs.length === 0) {
+      this.state.lastSyncedRev = Math.max(this.state.lastSyncedRev, targetRev);
+      return false;
+    }
 
     let i = 0;
     while (i < revs.length) {
@@ -1326,6 +1471,7 @@ export class SyncEngine {
         this.statsFor(seq).detail.deletedLocal.push(path);
       }
       delete this.state.files[path];
+      if (this.state.cloud) delete this.state.cloud[path];
       this.dirty.delete(path);
       return;
     }
@@ -1374,7 +1520,11 @@ export class SyncEngine {
       // "missing" (no tombstone) and a later resync with a higher cap will fetch it. Uploads are
       // never capped, so a big file this device authors still syncs up. A locally-dirty file is
       // exempt (below): we must resolve it, and it's already taking space anyway.
-      if (!this.downloadAllowed(remote.size)) {
+      // A RESIDENT file (tracked and on disk) is exempt: it already takes the space, and leaving it
+      // stale would let its next local edit be pushed over this newer remote version unmerged — push
+      // doesn't merge, and the entry is behind the cursor by then (Unload Design.md §4).
+      if (!(st && localBuf !== null) && !this.downloadAllowed(remote.size)) {
+        this.noteCloud(path, remote);
         // In bootstrap the colliding local file is a default we don't want to keep OR push up, but
         // it's over the cap so we won't download either — drop it from the dirty set so push()
         // can't upload the default (it's untracked, so push wouldn't otherwise skip it).
@@ -1633,7 +1783,234 @@ export class SyncEngine {
     return matches.sort((a, b) => a.length - b.length)[0];
   }
 
+  // ------------------------------------------------------------- unload (Unload Design.md)
+  /** Same-path collision guard (§7.2). A NEW local file (no baseline) whose path — under any
+   * case/NFC form — is a cloud-only file here would otherwise be uploaded as if the path were free,
+   * replacing the cloud copy the user never saw. Reconcile it with that copy first:
+   * text → union merge (both contents kept, then published); binary/config/oversized → keep both,
+   * the local bytes as a conflict copy next to the downloaded cloud file. Runs before push drains
+   * the dirty set, so whatever the resolution leaves dirty is published by this same push. */
+  private async resolveCloudCollisions(seq: number): Promise<void> {
+    const cloud = this.state.cloud;
+    if (!cloud || this.dirty.size === 0) return;
+    const fresh = [...this.dirty].filter((p) => !this.state.files[p] && !this.isExcluded(p));
+    if (fresh.length === 0 || Object.keys(cloud).length === 0) return;
+    const byCanon = new Map<string, string>();
+    for (const k of Object.keys(cloud)) byCanon.set(canonicalKey(k), k);
+    for (const path of fresh) {
+      const key = byCanon.get(canonicalKey(path));
+      if (!key) continue;
+      this.assertOwner(seq, "collision");
+      const localBuf = await this.readLocal(path);
+      if (!localBuf) continue; // a dirty path that's gone again — nothing to protect
+      const entry = cloud[key];
+      if (contentHash(localBuf) === entry.hash) {
+        this.record(path, entry); // the same bytes already — just adopt the baseline
+        delete cloud[key];
+        continue;
+      }
+      if (this.usesFreshestWins(path, localBuf.byteLength)) {
+        await this.keepBothCopies(seq, path, key, entry, localBuf);
+      } else {
+        await this.mergeWithCloudText(seq, path, key, localBuf);
+      }
+      this.notify(`Sync: "${path}" already existed in the cloud (not on this device) — merged`, true);
+    }
+  }
+
+  /** Text side of the collision guard: union merge with an empty base — the same result two devices
+   * creating one note concurrently already get — written locally and left dirty, so this push
+   * publishes it. Reads the cloud copy from ITS key, which differs from the local path when the two
+   * are case/NFC variants of one node; core's collapse then folds the pair to the merged, newer one. */
+  private async mergeWithCloudText(seq: number, localPath: string, cloudPath: string, localBuf: Uint8Array): Promise<void> {
+    const obj = await this.storage.get(`files/${cloudPath}`);
+    if (this.state.cloud) delete this.state.cloud[cloudPath];
+    if (!obj) return; // the cloud copy is gone after all (stale index): the path is free, upload as is
+    const merged = unionMerge("", decodeText(localBuf), decodeText(obj.body));
+    await this.write(localPath, encodeText(merged.text), new Date().toISOString());
+    this.dirty.add(localPath);
+    this.statsFor(seq).merged++;
+    this.recordMerged(seq, localPath);
+  }
+
+  /** Binary side of the collision guard: the local bytes move to a conflict copy (published as a new
+   * file), the cloud file is downloaded to its own path, and neither replaces the other. */
+  private async keepBothCopies(
+    seq: number,
+    localPath: string,
+    cloudPath: string,
+    entry: CloudEntry,
+    localBuf: Uint8Array,
+  ): Promise<void> {
+    const copy = await this.conflictCopyPath(localPath);
+    const obj = await this.storage.get(`files/${cloudPath}`);
+    if (!obj) {
+      // The cloud copy is gone after all (index was stale): the path is free, upload as usual.
+      if (this.state.cloud) delete this.state.cloud[cloudPath];
+      return;
+    }
+    await this.write(copy, localBuf, new Date().toISOString());
+    this.dirty.add(copy);
+    this.dirty.delete(localPath);
+    if (localPath !== cloudPath) await this.withApplying(localPath, () => this.vault.adapter.remove(localPath));
+    await this.write(cloudPath, obj.body, entry.mtime);
+    this.record(cloudPath, { ...entry, s3VersionId: obj.versionId ?? entry.s3VersionId });
+    this.statsFor(seq).pulled++;
+    this.statsFor(seq).merged++;
+    this.recordMerged(seq, cloudPath);
+    this.opts.log("warn", `cloud-only collision on ${cloudPath}: local copy kept as ${copy}`);
+  }
+
+  /** `dir/name (conflict <device>).ext`, numbered if that is taken too. */
+  private async conflictCopyPath(path: string): Promise<string> {
+    const slash = path.lastIndexOf("/");
+    const dir = slash >= 0 ? path.slice(0, slash + 1) : "";
+    const file = path.slice(slash + 1);
+    const dot = file.lastIndexOf(".");
+    const stem = dot > 0 ? file.slice(0, dot) : file;
+    const ext = dot > 0 ? file.slice(dot) : "";
+    for (let n = 1; ; n++) {
+      const tag = n === 1 ? `conflict ${this.opts.deviceId}` : `conflict ${this.opts.deviceId} ${n}`;
+      const candidate = `${dir}${stem} (${tag})${ext}`;
+      if (!(await this.vault.adapter.exists(candidate))) return candidate;
+    }
+  }
+
+  /** Evict resident files under unloaded folders (§8.1). A file goes only if its bytes are provably
+   * in S3: tracked, not dirty/renamed, and its disk hash equals the recorded baseline — the baseline
+   * is only ever set from a pull or a completed push. Its state entry is deleted BEFORE the file, so
+   * however the resulting delete event is ordered, push finds no baseline and nothing on disk — a
+   * no-op, never a tombstone. Works offline (the index is then seeded from the baselines). */
+  private async evict(seq: number): Promise<EvictResult> {
+    const result: EvictResult = { evicted: 0, bytes: 0, kept: [] };
+    let remote: Record<string, SnapshotEntry> | null = null;
+    try {
+      remote = (await loadRemoteState(this.storage, this.opts.concurrency)).state.files;
+    } catch (err) {
+      this.opts.log("warn", `unload: remote state unavailable, indexing from local baselines (${(err as Error)?.message ?? err})`);
+    }
+    const cloud = (this.state.cloud ??= {});
+    // Phase 1 — decide, and forget. Nothing is deleted yet.
+    const doomed: { path: string; hash: string }[] = [];
+    const targets = Object.keys(this.state.files).filter((p) => this.isUnloaded(p));
+    await mapPool(targets, this.opts.concurrency, async (path) => {
+      this.assertOwner(seq, "unload");
+      const st = this.state.files[path];
+      if (!st) return;
+      if (this.dirty.has(path) || this.renames.has(path) || this.applying.has(path)) {
+        result.kept.push(path);
+        return;
+      }
+      const buf = await this.readLocal(path);
+      if (buf === null) return; // tracked but already gone: normal reconcile owns that delete
+      if (contentHash(buf) !== st.hash) {
+        result.kept.push(path); // edited since the last sync — not in S3 yet
+        return;
+      }
+      const r = remote?.[path];
+      if (r && !isTombstone(r)) this.noteCloud(path, r);
+      else if (!remote) {
+        cloud[path] = { hash: st.hash, mtime: st.mtime, s3VersionId: st.s3VersionId, size: buf.byteLength, rev: this.state.lastSyncedRev };
+      }
+      doomed.push({ path, hash: st.hash });
+      result.bytes += buf.byteLength;
+    });
+    for (const { path } of doomed) {
+      delete this.state.files[path];
+      this.pendingPull.delete(path);
+    }
+    if (remote) this.refreshCloudIndex(remote);
+    // Phase 2 — persist the forgetting BEFORE any file goes. The other order is unsafe: a crash
+    // between deleting files and persisting would leave state tracking files that are gone, which
+    // the next offline scan reads as user deletes and tombstones off every device. In this order a
+    // crash leaves untracked files whose bytes match the index — the collision guard adopts them.
+    await this.opts.onStateChanged(this.state);
+    // Phase 3 — delete, re-checking each file: one edited in the meantime stays (it's untracked now,
+    // so its dirty mark makes the collision guard merge it with the cloud copy).
+    const evicted: string[] = [];
+    await mapPool(doomed, this.opts.concurrency, async ({ path, hash }) => {
+      this.assertOwner(seq, "unload");
+      const buf = await this.readLocal(path);
+      if (!buf || contentHash(buf) !== hash || this.dirty.has(path)) {
+        if (buf) result.bytes -= buf.byteLength;
+        if (buf) result.kept.push(path);
+        return;
+      }
+      await this.withApplying(path, () => this.vault.adapter.remove(path));
+      evicted.push(path);
+    });
+    result.evicted = evicted.length;
+    await this.pruneEmptyDirs(evicted);
+    if (evicted.length) this.opts.log("info", `unload: evicted ${evicted.length} files (${result.bytes} bytes)`);
+    for (const p of result.kept.slice(0, LOG_LIST_CAP)) this.opts.log("info", `unload: kept ${p} (not in S3 yet)`);
+    await this.opts.onStateChanged(this.state);
+    return result;
+  }
+
+  /** Remove directories left empty by eviction — but never the TOP unloaded folder (its parent is
+   * loaded), which stays as an empty, badge-marked folder the user can right-click to load back. */
+  private async pruneEmptyDirs(evicted: string[]): Promise<void> {
+    const adapter = this.vault.adapter as Vault["adapter"] & { rmdir?: (p: string, r: boolean) => Promise<void> };
+    if (typeof adapter.rmdir !== "function" || typeof adapter.list !== "function") return;
+    const dirs = new Set<string>();
+    for (const p of evicted) {
+      const parts = p.split("/").slice(0, -1);
+      for (let i = parts.length; i > 0; i--) dirs.add(parts.slice(0, i).join("/"));
+    }
+    const parentUnloaded = (dir: string): boolean => {
+      const parent = dir.split("/").slice(0, -1).join("/");
+      return parent !== "" && this.isUnloaded(`${parent}/\u0001`);
+    };
+    const deepestFirst = [...dirs].sort((a, b) => b.split("/").length - a.split("/").length);
+    for (const dir of deepestFirst) {
+      if (!this.isUnloaded(`${dir}/\u0001`) || !parentUnloaded(dir)) continue;
+      try {
+        const listing = await adapter.list(dir);
+        if (listing.files.length === 0 && listing.folders.length === 0) await adapter.rmdir(dir, false);
+      } catch {
+        /* cosmetic only — an empty folder left behind is harmless */
+      }
+    }
+  }
+
+  /** Scoped catch-up (§8.2): download every live remote file that is not tracked, not excluded and
+   * not unloaded. Those files are older than the cursor — a folder loaded back, an excluded folder
+   * re-enabled — so no incremental pull will list them. Goes through applyRemote, so the size cap
+   * and the conflict rules (a local file at the same path merges) apply as usual. */
+  private async fetchMissing(seq: number, scanLocal: string[]): Promise<FetchMissingResult> {
+    const { state: remote } = await loadRemoteState(this.storage, this.opts.concurrency);
+    this.nodeIndex = new Map();
+    for (const k of Object.keys(this.state.files)) this.nodeIndex.set(canonicalKey(k), k);
+    const todo: [string, SnapshotEntry][] = [];
+    for (const [path, entry] of Object.entries(remote.files)) {
+      if (isTombstone(entry) || this.isExcluded(path) || !this.isSafePath(path)) continue;
+      if (this.nodeIndex.has(canonicalKey(path)) || this.isUnloaded(path)) continue;
+      todo.push([path, entry]);
+    }
+    const before = this.statsFor(seq).pulled;
+    try {
+      await mapPool(todo, this.opts.concurrency, ([path, entry]) => this.applyRemote(path, entry, seq));
+    } finally {
+      this.nodeIndex = undefined;
+    }
+    this.refreshCloudIndex(remote.files);
+    // Local files that were invisible to sync (created while their folder was excluded) — publish.
+    const prefixes = scanLocal.map((f) => f.replace(/\/?$/, "/"));
+    if (prefixes.length) {
+      for (const file of this.vault.getFiles()) {
+        if (!prefixes.some((f) => file.path.startsWith(f))) continue;
+        if (!this.state.files[file.path]) this.markDirty(file.path);
+      }
+    }
+    await this.opts.onStateChanged(this.state);
+    return {
+      downloaded: this.statsFor(seq).pulled - before,
+      cloudOnly: Object.keys(this.state.cloud ?? {}).length,
+    };
+  }
+
   private async push(seq: number, label: string): Promise<void> {
+    await this.resolveCloudCollisions(seq);
     // Snapshot the dirty set and DRAIN it now. Vault events call markDirty() synchronously, so an
     // edit saved DURING this (possibly multi-second) cycle then re-populates this.dirty and is
     // pushed next cycle — the old blanket this.dirty.clear() at the end silently wiped such edits.
@@ -1843,7 +2220,33 @@ export class SyncEngine {
 
   private record(path: string, entry: FileEntry & { s3VersionId?: string }): void {
     this.state.files[path] = { hash: entry.hash, s3VersionId: entry.s3VersionId, mtime: entry.mtime };
+    if (this.state.cloud) delete this.state.cloud[path];
     this.dirty.delete(path);
+  }
+
+  /** Track a remote entry this device declines to hold (§6): live → index it, tombstone → forget it. */
+  private noteCloud(path: string, entry: SnapshotEntry): void {
+    const cloud = (this.state.cloud ??= {});
+    if (isTombstone(entry)) {
+      delete cloud[path];
+      return;
+    }
+    const e = entry as FileEntry & SnapshotEntry;
+    cloud[path] = { hash: e.hash, size: e.size, mtime: e.mtime, s3VersionId: e.s3VersionId, rev: e.rev };
+  }
+
+  /** Rebuild the cloud-only index from a full remote state: every live, syncable remote file this
+   * device doesn't track (under any case/NFC form). Run after cycles that load the whole state. */
+  private refreshCloudIndex(remote: Record<string, SnapshotEntry>): void {
+    const tracked = new Set(Object.keys(this.state.files).map(canonicalKey));
+    const next: Record<string, CloudEntry> = {};
+    for (const [path, entry] of Object.entries(remote)) {
+      if (isTombstone(entry) || this.isExcluded(path) || !this.isSafePath(path)) continue;
+      if (tracked.has(canonicalKey(path))) continue;
+      const e = entry as FileEntry & SnapshotEntry;
+      next[path] = { hash: e.hash, size: e.size, mtime: e.mtime, s3VersionId: e.s3VersionId, rev: e.rev };
+    }
+    this.state.cloud = next;
   }
 
   /** Rename the local on-disk file `from` → `to` when they're the same node under a different

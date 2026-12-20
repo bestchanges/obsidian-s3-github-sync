@@ -1,5 +1,17 @@
-import { Menu, Notice, Platform, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile, getLinkpath, normalizePath, requestUrl } from "obsidian";
-import { CycleAbandonedError, PendingWork, SyncEngine, SyncState, FileState } from "./engine";
+import { Menu, Notice, Platform, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile, TFolder, getLinkpath, normalizePath, requestUrl } from "obsidian";
+import { CycleAbandonedError, PendingWork, SyncEngine, SyncState, FileState, type CloudEntry } from "./engine";
+import { setFolderUnloaded, parseUnloadRules, normalizeFolder } from "./unload";
+import {
+  CloudNoteModal,
+  confirmDialog,
+  folderIsUnloaded,
+  folderStats,
+  FolderPickModal,
+  formatBytes,
+  UnloadManageModal,
+  type UnloadHost,
+} from "./unload-ui";
+import { canonicalKey } from "@vault-sync/core";
 import { S3FetchAdapter } from "./s3-fetch-adapter";
 import { SyncLogger } from "./logger";
 import { VersionHistoryModal } from "./history-modal";
@@ -29,6 +41,9 @@ interface Settings {
   machineFingerprint: string;
   pollIntervalSec: number; // default 15 — the BASELINE of the adaptive poll (§4.9a)
   excludedFolders: string[]; // local-only until re-enabled (§2.2)
+  /** Cloud-only folders on THIS device (Unload Design.md): gitignore-style folder lines, see
+   * unload.ts. Managed from the folder menu / "Cloud-only folders" dialog, not typed by hand. */
+  unloadRules: string[];
   /** per-device download cap in MB; files larger than this stay in the cloud on THIS device to
    * save space (uploads always sync). 0 = no limit. Lives in per-device data.json, so each device
    * sets its own (e.g. 10 on mobile, 0 on the laptop). */
@@ -68,6 +83,7 @@ const DEFAULT_SETTINGS: Settings = {
   machineFingerprint: "",
   pollIntervalSec: 15,
   excludedFolders: [],
+  unloadRules: [],
   maxDownloadMB: 10, // small by default → mobile stays lean; set 0 on desktop for the full vault
   verbose: false,
   mobileConcurrency: 8,
@@ -92,9 +108,12 @@ interface LegacyData {
 /** Compact on-disk state: short keys + array entries, gzipped into its own file. Keeps data.json
  * small/copyable and avoids rewriting ~4 MB of plain JSON (20k files) on every sync. */
 type CompactEntry = [hash: string, mtime: string] | [hash: string, mtime: string, s3VersionId: string];
+/** Cloud-only index entry (Unload Design.md §6): [hash, mtime, size, rev, s3VersionId?]. */
+type CompactCloud = [hash: string, mtime: string, size: number, rev: number] | [hash: string, mtime: string, size: number, rev: number, s3VersionId: string];
 interface CompactState {
   r: number;
   f: Record<string, CompactEntry>;
+  c?: Record<string, CompactCloud>;
 }
 
 function serializeState(s: SyncState): CompactState {
@@ -102,7 +121,15 @@ function serializeState(s: SyncState): CompactState {
   for (const [p, st] of Object.entries(s.files)) {
     f[p] = st.s3VersionId ? [st.hash, st.mtime, st.s3VersionId] : [st.hash, st.mtime];
   }
-  return { r: s.lastSyncedRev, f };
+  const out: CompactState = { r: s.lastSyncedRev, f };
+  if (s.cloud && Object.keys(s.cloud).length) {
+    const c: Record<string, CompactCloud> = {};
+    for (const [p, e] of Object.entries(s.cloud)) {
+      c[p] = e.s3VersionId ? [e.hash, e.mtime, e.size, e.rev, e.s3VersionId] : [e.hash, e.mtime, e.size, e.rev];
+    }
+    out.c = c;
+  }
+  return out;
 }
 
 function deserializeState(c: CompactState): SyncState {
@@ -110,7 +137,11 @@ function deserializeState(c: CompactState): SyncState {
   for (const [p, e] of Object.entries(c.f ?? {})) {
     files[p] = { hash: e[0], mtime: e[1], s3VersionId: e[2] };
   }
-  return { lastSyncedRev: c.r ?? 0, files };
+  const cloud: Record<string, CloudEntry> = {};
+  for (const [p, e] of Object.entries(c.c ?? {})) {
+    cloud[p] = { hash: e[0], mtime: e[1], size: e[2], rev: e[3], s3VersionId: e[4] };
+  }
+  return { lastSyncedRev: c.r ?? 0, files, cloud };
 }
 
 /** Desktop-only: how long after launch the offline scan is armed. Keeps the first moments of a
@@ -274,6 +305,15 @@ export default class S3SyncPlugin extends Plugin {
     // hook; Obsidian's own "Open version history" is Sync-only and has no API to extend.
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile) => {
+        if (file instanceof TFolder && this.configured() && this.unloadable(file.path)) {
+          const unloaded = folderIsUnloaded(this.settings.unloadRules, file.path);
+          menu.addItem((item) =>
+            item
+              .setTitle(unloaded ? "Load onto this device (S3 sync)" : "Unload from this device (S3 sync)")
+              .setIcon(unloaded ? "lucide-cloud-download" : "lucide-cloud-off")
+              .onClick(() => void (unloaded ? this.loadFolder(file.path) : this.unloadFolder(file.path))));
+          return;
+        }
         if (!(file instanceof TFile) || !this.configured()) return;
         if (this.engine?.isExcluded(file.path)) return;
         menu.addItem((item) =>
@@ -302,11 +342,51 @@ export default class S3SyncPlugin extends Plugin {
     }
     this.addCommand({
       id: "force-sync-linked-files",
-      name: "Force download linked files of this note (ignore size limit)",
+      name: "Download linked files missing on this device",
       checkCallback: (checking: boolean) => {
         const file = this.app.workspace.getActiveFile();
         if (!file || file.extension !== "md" || !this.engine) return false;
         if (!checking) void this.forceSyncLinkedFiles(file);
+        return true;
+      },
+    });
+
+    // Unload (Unload Design.md §9): cloud-only folders, managed without typing paths.
+    this.addCommand({
+      id: "unload-note-folder",
+      name: "Unload this note's folder from this device",
+      checkCallback: (checking: boolean) => {
+        const file = this.app.workspace.getActiveFile();
+        const folder = file?.parent?.path;
+        if (!file || !folder || folder === "/" || !this.engine || !this.unloadable(folder)) return false;
+        if (!checking) {
+          // Offer the note's folder and every ancestor — "this folder" is often one level too deep.
+          const parts = folder.split("/");
+          const chain = parts.map((_, i) => parts.slice(0, parts.length - i).join("/"));
+          if (chain.length === 1) void this.unloadFolder(folder);
+          else new FolderPickModal(this.app, chain, "Which folder to unload?", (f) => void this.unloadFolder(f)).open();
+        }
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "load-folder",
+      name: "Load an unloaded folder back onto this device",
+      checkCallback: (checking: boolean) => {
+        const folders = parseUnloadRules(this.settings.unloadRules)
+          .filter((r) => !r.keep && !r.folder.includes("*"))
+          .map((r) => r.folder);
+        if (!this.engine || folders.length === 0) return false;
+        if (!checking) new FolderPickModal(this.app, folders, "Folder to load back", (f) => void this.loadFolder(f)).open();
+        return true;
+      },
+    });
+    this.addCommand({
+      id: "manage-unloaded-folders",
+      name: "Manage cloud-only folders…",
+      checkCallback: (checking: boolean) => {
+        if (!this.engine) return false;
+        if (!checking) new UnloadManageModal(this.unloadHost()).open();
         return true;
       },
     });
@@ -317,11 +397,18 @@ export default class S3SyncPlugin extends Plugin {
       this.engine?.markDirty(file.path);
       this.noteLocalChange(file.path);
     };
-    this.registerEvent(this.app.vault.on("create", onChange));
+    this.registerEvent(this.app.vault.on("create", (file) => {
+      onChange(file);
+      if (file instanceof TFile) this.checkCloudNameCollision(file);
+    }));
     this.registerEvent(this.app.vault.on("modify", onChange));
-    this.registerEvent(this.app.vault.on("delete", onChange));
+    this.registerEvent(this.app.vault.on("delete", (file) => {
+      onChange(file);
+      if (file instanceof TFolder) this.warnPartialFolderOp(file.path, "deleted");
+    }));
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
+        if (file instanceof TFolder) this.warnPartialFolderOp(oldPath, "moved");
         // Record the rename so the old path's tombstone carries `renamedTo`: other devices
         // fold a divergent copy of `old` onto `new` instead of resurrecting it.
         if (file instanceof TFile) this.engine?.recordRename(oldPath, file.path);
@@ -368,9 +455,12 @@ export default class S3SyncPlugin extends Plugin {
 
     // defer startup sync until the vault index is ready
     this.app.workspace.onLayoutReady(() => void this.startup());
+    // O(rules) — no vault walk. Nothing at all when nothing is unloaded.
+    this.refreshUnloadBadges();
   }
 
   onunload(): void {
+    this.unloadBadgeEl?.remove();
     // Best-effort flush before teardown so a debounced edit isn't lost when the app quits/reloads.
     // Kick it BEFORE clearing pushTimer (flushPendingPush cancels the debounce and syncs now).
     this.flushPendingPush();
@@ -721,6 +811,211 @@ export default class S3SyncPlugin extends Plugin {
     return [path, ...lines].join("\n");
   }
 
+  // -------------------------------------------------- unload (Unload Design.md)
+  private unloadBadgeEl: HTMLStyleElement | null = null;
+
+  /** The config dir and excluded folders can't be unloaded: the first carries this plugin and every
+   * device's settings, the second already isn't synced at all. */
+  private unloadable(folder: string): boolean {
+    const f = normalizeFolder(folder);
+    const config = this.app.vault.configDir;
+    if (!f || f === config || f.startsWith(config + "/")) return false;
+    return !this.engine?.isExcluded(f + "/");
+  }
+
+  unloadHost(): UnloadHost {
+    return {
+      app: this.app,
+      rules: () => this.settings.unloadRules,
+      cloudOnly: () => this.engine?.cloudOnlyFiles() ?? {},
+      residentPaths: () => Object.keys(this.syncState.files),
+      unloadFolder: (f) => this.unloadFolder(f),
+      loadFolder: (f) => this.loadFolder(f),
+      evictResident: () => this.applyUnloadRules(this.settings.unloadRules, { evict: true, fetch: false }),
+      applyRules: (lines) => this.applyUnloadRules(lines, { evict: true, fetch: true, confirm: true }),
+    };
+  }
+
+  /** Folder menu / command: keep `folder` in the cloud only on this device. */
+  async unloadFolder(folder: string): Promise<void> {
+    const f = normalizeFolder(folder);
+    if (!this.engine || !this.unloadable(f)) return;
+    const lines = setFolderUnloaded(this.settings.unloadRules, f, true);
+    const prefix = canonicalKey(f) + "/";
+    const here = this.app.vault.getFiles().filter((x) => canonicalKey(x.path).startsWith(prefix));
+    const bytes = here.reduce((n, x) => n + x.stat.size, 0);
+    const ok = await confirmDialog(
+      this.app,
+      `Unload "${f}" from this device?`,
+      [
+        `${here.length} file${here.length === 1 ? "" : "s"} (${formatBytes(bytes)}) will be removed from ` +
+          "this device. They stay in the cloud and on your other devices.",
+        "Notes you create or edit in this folder still sync. Files with changes that aren't " +
+          "uploaded yet are kept until they are.",
+        "Load it back any time from the folder's menu or “Manage cloud-only folders…”.",
+      ],
+      "Unload",
+    );
+    if (!ok) return;
+    await this.applyUnloadRules(lines, { evict: true, fetch: false });
+  }
+
+  /** Folder menu / command: bring `folder` back onto this device. */
+  async loadFolder(folder: string): Promise<void> {
+    const f = normalizeFolder(folder);
+    if (!this.engine) return;
+    await this.applyUnloadRules(setFolderUnloaded(this.settings.unloadRules, f, false), { evict: false, fetch: true });
+  }
+
+  /** Persist new rules, swap them into the live engine and move the bytes: evict what became
+   * unloaded, fetch what became loaded. */
+  async applyUnloadRules(
+    lines: string[],
+    what: { evict: boolean; fetch: boolean; confirm?: boolean },
+  ): Promise<void> {
+    if (!this.engine) {
+      new Notice("S3 Vault Sync: not configured");
+      return;
+    }
+    if (this.settings.syncPaused) {
+      new Notice("S3 Vault Sync is paused — resume it before unloading or loading folders.");
+      return;
+    }
+    if (what.confirm) {
+      const ok = await confirmDialog(
+        this.app,
+        "Apply unload rules?",
+        ["Files in folders these rules unload are removed from this device (they stay in the cloud); " +
+          "folders they no longer unload are downloaded."],
+        "Apply",
+      );
+      if (!ok) return;
+    }
+    this.settings.unloadRules = lines;
+    await this.persistSettings();
+    this.engine.setUnloadRules(lines);
+    this.refreshUnloadBadges();
+    try {
+      const parts: string[] = [];
+      if (what.evict) {
+        new Notice("S3 Vault Sync: unloading…");
+        const r = await this.engine.evictUnloadedFiles();
+        parts.push(`${r.evicted} file${r.evicted === 1 ? "" : "s"} removed from this device (${formatBytes(r.bytes)})`);
+        if (r.kept.length) parts.push(`${r.kept.length} kept — changes not uploaded yet`);
+      }
+      if (what.fetch) {
+        new Notice("S3 Vault Sync: loading…");
+        const r = await this.engine.fetchMissingFiles();
+        parts.push(`${r.downloaded} file${r.downloaded === 1 ? "" : "s"} downloaded`);
+      }
+      new Notice(`S3 Vault Sync: ${parts.join("; ")}.`);
+    } catch (err) {
+      this.logger.error("unload/load failed", err);
+      new Notice(`S3 Vault Sync: unload/load failed — ${String(err)}`);
+    }
+  }
+
+  /** ☁ after each unloaded folder's name in the file explorer — one injected stylesheet keyed on the
+   * explorer's `data-path` attribute (no DOM patching; degrades to "no badge" if the markup changes).
+   * Wildcard rules aren't badged: they don't name one folder. */
+  refreshUnloadBadges(): void {
+    const rules = parseUnloadRules(this.settings.unloadRules);
+    const folders = rules
+      .filter((r) => !r.keep && !r.folder.includes("*"))
+      .map((r) => r.folder)
+      .filter((f) => folderIsUnloaded(this.settings.unloadRules, f));
+    if (folders.length === 0) {
+      this.unloadBadgeEl?.remove();
+      this.unloadBadgeEl = null;
+      return;
+    }
+    const esc = (v: string) => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const css = folders
+      .map((f) => `.nav-folder-title[data-path="${esc(f)}" i] .nav-folder-title-content::after`)
+      .join(",\n") + ' { content: " ☁"; opacity: 0.6; }';
+    if (!this.unloadBadgeEl) {
+      this.unloadBadgeEl = document.head.createEl("style", { attr: { id: "vault-s3-sync-unload-badges" } });
+    }
+    this.unloadBadgeEl.textContent = css;
+  }
+
+  /** Same name, different folder (§7.3): a fresh note whose name matches a cloud-only note. An EMPTY
+   * one is almost always a click on a link that didn't resolve because the target isn't here — offer
+   * the real note instead. One with content only gets a Notice; we never touch what the user wrote. */
+  private checkCloudNameCollision(file: TFile): void {
+    const engine = this.engine;
+    // Obsidian fires `create` for every file while the vault loads — that is not a user creating a
+    // note, and scanning the index per file there would cost O(files × cloud-only) at startup.
+    if (!this.app.workspace.layoutReady) return;
+    if (!engine || file.extension !== "md" || engine.applying.has(file.path)) return;
+    const cloud = engine.cloudOnlyFiles();
+    const name = canonicalKey(file.name);
+    let match: string | undefined;
+    for (const p of Object.keys(cloud)) {
+      if (canonicalKey(p.split("/").pop() ?? "") === name && canonicalKey(p) !== canonicalKey(file.path)) {
+        if (!match || p.length < match.length) match = p; // Obsidian's shortest-path tiebreak
+      }
+    }
+    if (!match) return;
+    const cloudPath = match;
+    if (file.stat.size > 0) {
+      new Notice(`S3 Vault Sync: a note named "${file.basename}" also exists in the cloud at ${cloudPath} (not on this device).`, 8000);
+      return;
+    }
+    new CloudNoteModal(this.app, file.path, cloudPath, () => void this.swapForCloudNote(file, cloudPath)).open();
+  }
+
+  private async swapForCloudNote(stub: TFile, cloudPath: string): Promise<void> {
+    if (!this.engine) return;
+    try {
+      const r = await this.engine.forceDownloadPaths([cloudPath]);
+      if (r.downloaded + r.upToDate === 0) {
+        new Notice(`S3 Vault Sync: couldn't download ${cloudPath}.`);
+        return;
+      }
+      // The pull wrote through the adapter; give the vault index a moment to see the new file.
+      let target: TAbstractFile | null = null;
+      for (let i = 0; i < 30 && !(target instanceof TFile); i++) {
+        target = this.app.vault.getAbstractFileByPath(cloudPath);
+        if (!(target instanceof TFile)) await new Promise((res) => window.setTimeout(res, 100));
+      }
+      if (stub.stat.size === 0 && this.app.vault.getAbstractFileByPath(stub.path)) await this.app.vault.delete(stub);
+      if (target instanceof TFile) await this.app.workspace.getLeaf(false).openFile(target);
+    } catch (err) {
+      this.logger.error("download cloud note failed", err);
+      new Notice(`S3 Vault Sync: download failed — ${String(err)}`);
+    }
+  }
+
+  /** A folder rename/delete on this device only ever touches the files this device HOLDS. Say so
+   * when the folder also has cloud-only files, which stay where they are (§7.4). */
+  private warnPartialFolderOp(folder: string, verb: "moved" | "deleted"): void {
+    if (!this.engine) return;
+    const { cloud } = folderStats(
+      { cloudOnly: () => this.engine?.cloudOnlyFiles() ?? {}, residentPaths: () => [] },
+      folder,
+    );
+    if (cloud === 0) return;
+    new Notice(
+      `S3 Vault Sync: only the files on this device were ${verb}. ${cloud} cloud-only file` +
+        `${cloud === 1 ? "" : "s"} remain in "${folder}" — load the folder first to ${verb === "moved" ? "move" : "delete"} all of it.`,
+      10000,
+    );
+  }
+
+  /** Folders just removed from the excluded list: fetch their cloud files (older than the cursor, so
+   * no ordinary pull lists them) and publish what was created locally meanwhile (Unload Design §12). */
+  async reenableFolders(folders: string[]): Promise<void> {
+    if (!this.engine || this.settings.syncPaused) return;
+    try {
+      const r = await this.engine.fetchMissingFiles(folders);
+      new Notice(`S3 Vault Sync: re-enabled ${folders.join(", ")} — ${r.downloaded} file(s) downloaded.`);
+    } catch (err) {
+      this.logger.error("re-enable folders failed", err);
+      new Notice(`S3 Vault Sync: re-enabling folders failed — ${String(err)}`);
+    }
+  }
+
   rebuildEngine(): void {
     // Unpublished work the outgoing engine is holding. A settings change rebuilds the engine, and
     // the replacement starts with an empty dirty set — without this hand-over those edits would be
@@ -750,6 +1045,7 @@ export default class S3SyncPlugin extends Plugin {
         log: (level, msg) => this.logger.log(level, msg),
         selfDir: this.manifest.dir ?? ".obsidian/plugins/vault-s3-sync",
         excludedFolders: this.settings.excludedFolders,
+        unloadRules: this.settings.unloadRules,
         maxDownloadBytes: this.settings.maxDownloadMB > 0
           ? Math.round(this.settings.maxDownloadMB * 1024 * 1024)
           : 0,
@@ -1391,13 +1687,54 @@ class S3SyncSettingTab extends PluginSettingTab {
             await save();
           }));
     new Setting(containerEl)
-      .setName("Excluded folders")
-      .setDesc("One per line. Local-only until re-enabled; re-enabling merges local and remote (union).")
-      .addTextArea((t) =>
-        t.setValue(s.excludedFolders.join("\n")).onChange(async (v) => {
-          s.excludedFolders = v.split("\n").map((x) => x.trim()).filter(Boolean);
+      .setName("Cloud-only folders (unloaded)")
+      .setDesc(
+        "Folders whose files stay in the cloud and are not downloaded to this device — keeps a " +
+          "phone's vault small and fast. Notes you create or edit there still sync. Manage them " +
+          "from a folder's right-click menu, or here.",
+      )
+      .addButton((b) =>
+        b.setButtonText("Manage…").onClick(() => new UnloadManageModal(this.plugin.unloadHost()).open()));
+    for (const rule of parseUnloadRules(s.unloadRules)) {
+      new Setting(containerEl)
+        .setClass("vault-s3-unload-rule")
+        .setName(`${rule.keep ? "keep " : "☁ "}${rule.folder}`)
+        .addExtraButton((b) =>
+          b
+            .setIcon("lucide-x")
+            .setTooltip(rule.keep ? "Remove this exception" : "Load back onto this device")
+            .onClick(async () => {
+              // Drop exactly this rule's line(s); every other rule keeps its place and meaning.
+              const lines = s.unloadRules.filter((l) => {
+                const [r] = parseUnloadRules([l]);
+                return !r || r.folder !== rule.folder || r.keep !== rule.keep;
+              });
+              await this.plugin.applyUnloadRules(lines, { evict: rule.keep, fetch: !rule.keep });
+              this.display();
+            }));
+    }
+    new Setting(containerEl)
+      .setName("Local-only folders (excluded)")
+      .setDesc(
+        "One per line. Not synced in either direction while listed: files here stay on this " +
+          "device only. Removing a folder from the list downloads its cloud files and uploads what " +
+          "was created here meanwhile. Applied when you leave the field.",
+      )
+      .addTextArea((t) => {
+        t.setValue(s.excludedFolders.join("\n"));
+        // Commit on blur, not per keystroke: every intermediate spelling would otherwise be applied
+        // (and a removed entry now triggers a download of that folder).
+        t.inputEl.addEventListener("blur", async () => {
+          const next = t.getValue().split("\n").map((x) => x.trim()).filter(Boolean);
+          const removed = s.excludedFolders.filter((f) => !next.includes(f));
+          if (next.join("\n") === s.excludedFolders.join("\n")) return;
+          s.excludedFolders = next;
           await save();
-        }));
+          // Re-enabled folders: their remote files are older than the cursor, so no ordinary pull
+          // will bring them — run the scoped catch-up, and publish what was created locally (§12).
+          if (removed.length) void this.plugin.reenableFolders(removed);
+        });
+      });
     new Setting(containerEl)
       .setName("Max download size (MB)")
       .setDesc(
