@@ -31,6 +31,13 @@ Three things make the problem worse on this vault:
 - **The delete reaches every device in seconds.** Every peer applies the tombstone, so there is no
   device left that still has the file.
 
+Then it got more tangled, in a way that will happen again. Other notes still link to the deleted
+note (`[[<note>]]`). The user clicked one of those links, and Obsidian did what it always does with
+an unresolved link: it **created a new, empty note with that name**, in the folder for new notes
+(`newFileLocation: "root"` on this vault, so `<note>.md` at the vault root). Now there are two
+claims on one name: the empty note, which is live and syncs to every device, and the deleted
+original. A restore has to handle that. §7.1 explains how.
+
 ## 2. The bytes still exist: what we can rely on
 
 Nothing new has to be stored. The protocol already keeps everything an undelete needs:
@@ -109,6 +116,13 @@ A path is listed when **all** of these hold:
    as a tombstone. `foldDeltas` already collapses those, and the check makes sure anyway.
 4. The path is not excluded on this device (`isExcluded`), so the modal never offers to restore a
    file the sync would refuse to push.
+
+There is one more kind of row, **"emptied"**: a live file of **0 bytes** (or whitespace only) whose
+S3 version list has an older, non-empty version. That is what is left when a placeholder note is
+created at the **same** path as the deleted one (§7.1, case B). The new empty version replaced the
+tombstone in the snapshot, so rules 1–3 can no longer see it. Finding these costs one
+`listVersions` per empty file in the snapshot, which carries `size`. A vault has few empty files, and
+the checks run only while the modal is open.
 
 Order: `rev` descending. `rev` is dense and total, so it orders correctly even where `at` is
 missing. For a legacy tombstone with no `at`, the row says *"deleted before \<date of the next
@@ -222,11 +236,65 @@ time.
 Restoring several files (event, linked files) writes **all files first, then runs one cycle**, so
 they arrive in one delta. Peers then see the note and its image appear together.
 
-### Edge cases
+### 7.1 A placeholder note took the name (the 2026-12-20 case)
+
+**How it happens.** A note is deleted. Notes that linked to it now have unresolved links. Clicking
+one makes Obsidian create an empty note with the link's name, in the new-note folder. It is
+created by a click, not by the user deciding to write a note, and it is usually never typed into.
+Sync treats it as a new file and pushes it.
+
+**Why the ordinary rules aren't enough.**
+
+- If the placeholder is in **another folder** (this case: vault root vs `<folder>/`), the original
+  path is free. A plain restore succeeds, and the vault then has **two notes with the same name**.
+  `[[<note>]]` is then ambiguous: Obsidian links to only one of them, and which one depends on
+  where the linking note is. Some links go to the empty note and some to the restored one.
+- If the placeholder is at the **same path** (a vault whose new-note folder is "same folder as the
+  current file"), the "path is taken" rule below would restore the original as
+  `<note> (restored …).md` and keep the empty note under the real name. That is the wrong way round.
+
+**How undelete detects a placeholder.** When a row is selected, the modal looks for candidates
+**on this device** (`vault.getFiles()`, so a placeholder that hasn't been pushed yet counts too) and
+in the cloud state:
+
+- the same file name as the deleted file, compared with `canonicalKey` on the basename;
+- created **after** the delete. Locally that is `stat.ctime`. In the cloud it is the oldest S3
+  version of the placeholder's path; for case B it is the time of the 0-byte version;
+- and either **empty** (0 bytes or whitespace only, which is how Obsidian creates it) or **not
+  empty**.
+
+**What undelete then does.**
+
+| Placeholder | Offer | Default |
+|---|---|---|
+| **A. Empty, in another folder** | ☑ *Remove the empty note `<note>.md` (root). It was created after the delete, most likely by clicking a link.* The restore writes the original at its path and deletes the placeholder **in the same cycle**, so peers see one delta: original back, placeholder gone. | checked |
+| **B. Empty, at the same path** | Restore **in place**: write the original's bytes over the empty file. Nothing is lost (it was empty), and it shows up in version history like any other edit. | always; no "(restored …)" copy |
+| **C. Not empty** (the user typed into it), either folder | Don't delete it and don't merge it silently. Show its text next to the original, with three choices: ① *Move this text into the restored note* (append its body under a `---` line, add its frontmatter keys the original lacks, keep the original's value where both set a key; then delete the placeholder), ② *Keep both* (the two-notes-one-name problem stays, and the notice says so), ③ *Cancel*. | ② keep both |
+
+Placeholder deletes are ordinary deletes: they write a tombstone, so the placeholder itself shows
+up in the Deleted files list and can be restored too. For A and C①, if the placeholder is open in a
+tab, that tab is switched to the restored note, so the user lands on the note they were trying to
+open.
+
+**Links.** The links were written to the name (`[[<note>]]`, `newLinkFormat: "shortest"`), not to the
+placeholder's path. Once the placeholder is gone and the original is back, they resolve to the
+original again. Nothing has to be rewritten. If the user chose *Keep both*, undelete does **not**
+rewrite links either. Which links mean which note is the user's call.
+
+**When there is more than one candidate** (two placeholders made on two devices before either
+synced), each one is listed with its own checkbox and the same A/C rules.
+
+**Order of steps for A and C①**, all before one sync cycle: (1) write the original, (2) for C①,
+write the merged text into it, (3) delete the placeholder, (4) run the cycle. If a step fails, the
+later steps don't run. The original is written first, so a failure can leave an extra placeholder
+but never loses the original.
+
+### 7.2 Edge cases
 
 | Case | Behavior |
 |---|---|
-| **The path is taken**: a live file now exists at that path, or a case/NFC variant of it | Don't overwrite. Restore as `<name> (restored YYYY-MM-DD).<ext>` next to it and say so. Links that point to the original name will reach the live file, not the restored one. The notice says that too. The user can instead open version history of the live file, which may be the better tool here. |
+| **The path is taken by an empty placeholder** | See §7.1 case B: restore in place. |
+| **The path is taken**: a live, **non-empty** file now exists at that path, or a case/NFC variant of it | Don't overwrite. Restore as `<name> (restored YYYY-MM-DD).<ext>` next to it and say so. Links that point to the original name will reach the live file, not the restored one. The notice says that too. The user can instead open version history of the live file, which may be the better tool here. |
 | The parent folder is in **`excludedFolders`** | The row is not listed (§5 rule 4). |
 | The path is in an **unloaded** (cloud-only) folder on this device (§4.7.2) | Restore writes it locally, so it becomes a resident file. That is how unload already treats a file created in an unloaded folder: it stays and syncs. The notice says the file is now on this device. |
 | The file is over **`maxDownloadMB`** | Restore downloads it anyway, because the user asked for it, but the button shows the size (*"Restore (38 MB)"*). |
@@ -236,8 +304,9 @@ they arrive in one delta. Peers then see the note and its image appear together.
 | A peer that was **offline since before the delete** still has the file, edited | Already handled by the merge rules: it pulls the tombstone and then the restore, or it pushes its newer edit. Either way the file ends up live. |
 | The user restores the **same file twice** | The second time the path is taken by the first restore. Before writing, the modal compares the hash with the live file. If they're the same it says *"already restored"* and writes nothing. |
 
-Restore never deletes anything and never changes a tombstone. If the user made a mistake, they
-delete the restored file again.
+Restore never changes a tombstone, and the only thing it ever deletes is a placeholder the user
+ticked (§7.1), which then appears in the Deleted files list itself. If the user made a mistake,
+they delete the restored file again, or restore the placeholder.
 
 ## 8. Performance
 
@@ -268,8 +337,10 @@ needed now.
 
 ## 10. Today, and mitigations outside this feature
 
-**Recovering this incident now.** Until the feature ships, the files can be restored from the
-GitHub mirror, which has them in history:
+**Recovering this incident.** The plan is to restore it with this feature once it ships; it is the
+first real test of §7.1 case A. Nothing needs doing before then, because the content stays in S3
+and in git. If it is needed earlier, the files can be restored from the GitHub mirror, which has
+them in history. Delete the empty placeholder by hand in that case:
 
 ```bash
 git log --diff-filter=D --name-only -- '<folder>/'        # find the commit
@@ -308,6 +379,13 @@ that same device without extra work. Writing locally is simpler and reuses the t
   entries, `rev` above the tombstone, bytes identical to the last version. A second fake device
   pulls and gets both files. Also: path-taken renames to `(restored …)`; second restore is a no-op;
   excluded paths are not listed; restore while offline leaves the path in `pending.json`.
+- **Placeholders (§7.1)**: (A) delete a note, create an empty note with the same name in another
+  folder, restore: original back at its path, placeholder tombstoned, both in one delta, an open
+  tab of the placeholder now shows the original. (A, not pushed) the same with the placeholder only
+  on disk, never synced. (B) empty note at the same path: listed as "emptied", restored in place,
+  no `(restored …)` copy. (C) placeholder with text: not deleted by default; *Move this text* gives
+  original + appended body, frontmatter keys added without overwriting, placeholder tombstoned. A
+  note with the same name created **before** the delete is never offered as a placeholder.
 - **Link resolution**: `![[<image>.png]]` in a deleted note resolves to the deleted
   attachment, not to a live file of the same basename elsewhere, when the relative path matches.
 - **Manual**, on desktop and Android: the modal layout in both modes, image preview, the settings
@@ -322,5 +400,10 @@ that same device without extra work. Writing locally is simpler and reuses the t
 4. **Taken path** (§7): restore under a new name (default), or refuse and point to version history?
 5. **Linked files checked by default**: yes (default) or no?
 6. **CLI `undelete`**: needed in the first version, or is `deleted` (listing) enough?
-7. **Version**: this is a feature, so per the release process it ships as the next minor with no
+7. **Placeholder with text** (§7.1 case C): default *Keep both*, or default *Move this text into
+   the restored note*?
+8. **Placeholder detection by name only**: a note with the same name, created after the delete. Is
+   that strict enough, or should it also require that it was created by following a link? Obsidian
+   doesn't record that, so it would need a listener on link clicks, which is not worth it.
+9. **Version**: this is a feature, so per the release process it ships as the next minor with no
    manual bump. Agree?
