@@ -1,6 +1,6 @@
 # Undelete — recovering deleted files (design)
 
-> Status: **proposed, awaiting review.** Plugin-only, plus one pure helper in `packages/core`. No
+> Status: **reviewed 2026-12-21, being implemented** (decisions in §13). Plugin-only, plus one pure helper in `packages/core`. No
 > protocol change, no new S3 writes, no IAM change. git-sync does not change. References like §2.9
 > point into [IMPLEMENTATION.md](IMPLEMENTATION.md).
 >
@@ -225,16 +225,14 @@ Steps per file:
 3. Write with `vault.createBinary`, so the metadata cache, open views and other plugins see a
    normal create event. Set `mtime` to now. That makes the delete-vs-edit rule (§2.8) pick the
    restore: it is newer than the tombstone.
-4. Mark the path dirty and **start a sync cycle right away**.
+4. Mark the path dirty and let the **ordinary push debounce** (§4.4) publish it, exactly as version
+   history does. No extra cycle is forced: sync already runs almost constantly (§4.9a), so forcing
+   one would buy nothing. If sync can't run (offline, paused), the path stays in `pending.json`
+   (§4.4a) and goes up next time.
 
-Step 4 differs from version history on purpose. Version history waits for the debounce because a
-restore there is usually the start of editing (§4.12). An undelete is usually the end: the user
-wants the file back on every device, and on a phone the next thing they do is close the app. If
-the cycle can't run (offline, paused), the path stays in `pending.json` (§4.4a) and goes up next
-time.
-
-Restoring several files (event, linked files) writes **all files first, then runs one cycle**, so
-they arrive in one delta. Peers then see the note and its image appear together.
+Restoring several files (event, linked files) writes **all files first**, back to back, so the
+debounce coalesces them into one push and they usually arrive in one delta. Peers then see the note
+and its image appear together.
 
 ### 7.1 A placeholder note took the name (the 2026-12-20 case)
 
@@ -267,7 +265,7 @@ in the cloud state:
 
 | Placeholder | Offer | Default |
 |---|---|---|
-| **A. Empty, in another folder** | ☑ *Remove the empty note `<note>.md` (root). It was created after the delete, most likely by clicking a link.* The restore writes the original at its path and deletes the placeholder **in the same cycle**, so peers see one delta: original back, placeholder gone. | checked |
+| **A. Empty, in another folder** | ☑ *Remove the empty note `<note>.md` (root). It was created after the delete, most likely by clicking a link.* The restore writes the original at its path and deletes the placeholder right after it, so the same push carries both and peers see one delta: original back, placeholder gone. | checked |
 | **B. Empty, at the same path** | Restore **in place**: write the original's bytes over the empty file. Nothing is lost (it was empty), and it shows up in version history like any other edit. | always; no "(restored …)" copy |
 | **C. Not empty** (the user typed into it), either folder | Don't delete it and don't merge it silently. Show its text next to the original, with three choices: ① *Move this text into the restored note* (append its body under a `---` line, add its frontmatter keys the original lacks, keep the original's value where both set a key; then delete the placeholder), ② *Keep both* (the two-notes-one-name problem stays, and the notice says so), ③ *Cancel*. | ② keep both |
 
@@ -284,8 +282,8 @@ rewrite links either. Which links mean which note is the user's call.
 **When there is more than one candidate** (two placeholders made on two devices before either
 synced), each one is listed with its own checkbox and the same A/C rules.
 
-**Order of steps for A and C①**, all before one sync cycle: (1) write the original, (2) for C①,
-write the merged text into it, (3) delete the placeholder, (4) run the cycle. If a step fails, the
+**Order of steps for A and C①**, back to back so one push carries them: (1) write the original, (2) for C①,
+write the merged text into it, (3) delete the placeholder; the debounce then publishes them together. If a step fails, the
 later steps don't run. The original is written first, so a failure can leave an extra placeholder
 but never loses the original.
 
@@ -391,19 +389,16 @@ that same device without extra work. Writing locally is simpler and reuses the t
 - **Manual**, on desktop and Android: the modal layout in both modes, image preview, the settings
   button, and timing the listing on the phone with the real snapshot.
 
-## 13. Open questions for review
+## 13. Review decisions (2026-12-21)
 
-1. **Sync right after restore** (§7 step 4). The default here pushes at once, unlike version
-   history. Should both behave the same?
-2. **Default list window**: 90 days with "Show older". Or all, or 30?
-3. **Event join gap**: 60 s, same device. Is that the right width?
-4. **Taken path** (§7): restore under a new name (default), or refuse and point to version history?
-5. **Linked files checked by default**: yes (default) or no?
-6. **CLI `undelete`**: needed in the first version, or is `deleted` (listing) enough?
-7. **Placeholder with text** (§7.1 case C): default *Keep both*, or default *Move this text into
-   the restored note*?
-8. **Placeholder detection by name only**: a note with the same name, created after the delete. Is
-   that strict enough, or should it also require that it was created by following a link? Obsidian
-   doesn't record that, so it would need a listener on link clicks, which is not worth it.
-9. **Version**: this is a feature, so per the release process it ships as the next minor with no
-   manual bump. Agree?
+| # | Question | Decision |
+|---|---|---|
+| 1 | Sync right after restore? | **No.** The ordinary debounce publishes it, as in version history; sync runs almost constantly anyway (§7 step 4). |
+| 2 | Default list window | **90 days**, with *Show older*. |
+| 3 | Event join gap | **60 s**, same device. |
+| 4 | Path taken by a non-empty file | **Restore under a new name**, `<name> (restored YYYY-MM-DD).<ext>`. |
+| 5 | Linked deleted files ticked by default | **Yes.** |
+| 6 | CLI | **Both** `vault-s3-sync:deleted` and `vault-s3-sync:undelete` in the first version. |
+| 7 | Placeholder with text | **Keep both** by default; *Move this text into the restored note* is a button. |
+| 8 | Placeholder detection | **Same name + created after the delete** is enough. |
+| 9 | Version | Next minor, cut automatically on merge. |
