@@ -35,11 +35,18 @@ Two-way sync between an Obsidian vault and S3 (desktop **and** mobile), one leg 
   "Open version history" is Obsidian Sync–only with no plugin API, so this is our own panel over a
   richer source ([IMPLEMENTATION.md §2.9, §4.12](../../IMPLEMENTATION.md)). A **File recovery**
   snapshot is also taken before sync overwrites any local file, covering bytes that never reached S3.
+- **Deleted files (undelete)** — every file deleted on any device, grouped by delete, with a preview
+  and restore at the original path. A note comes back together with the deleted files it links to,
+  and an empty note that Obsidian created when a link to the deleted note was clicked is removed
+  ([Undelete Design.md](../../Undelete%20Design.md), [IMPLEMENTATION.md §4.12a](../../IMPLEMENTATION.md)).
 
-Commands: **Sync now**, **Export setup vault**, **Version history of this note**, **Unload this
+Commands: **Sync now**, **Export setup vault**, **Version history of this note**, **Restore deleted
+files…**, **Unload this
 note's folder from this device**, **Load an unloaded folder back onto this device**, **Manage
 cloud-only folders…**, **Download linked files missing on this device**; file-menu entries
-*Version history (S3 sync)* and, on folders, *Unload from / Load onto this device (S3 sync)*; CLI `vault-s3-sync:history --path <path>`. A full resync lives only
+*Version history (S3 sync)* and, on folders, *Unload from / Load onto this device (S3 sync)* and
+*Deleted files in this folder (S3 sync)*; settings button *Deleted files…*; CLI
+`vault-s3-sync:history --path <path>`, `vault-s3-sync:deleted`, `vault-s3-sync:undelete --path <path>`. A full resync lives only
 behind the warning-styled **Resync** button in settings — deliberately not a command (§4.5).
 Full settings and behavior: [IMPLEMENTATION.md §4.9](../../IMPLEMENTATION.md).
 

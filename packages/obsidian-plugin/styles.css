@@ -8,7 +8,7 @@
  * desktop `sync-history-content-container` + `sync-history-preview` (the classes Obsidian's own Sync
  * history modal uses). So it inherits the app's look and, more importantly, its sizing.
  *
- * Everything below exists only for the PHONE layout, where those desktop classes can't be used:
+ * The first rules below exist only for the PHONE layout, where those desktop classes can't be used:
  * `.sync-history-content-container` is `width: 0; flex: 1 1 auto`, which fills a flex ROW but
  * collapses to min-content inside `.is-phone .modal-content`'s column.
  */
@@ -40,4 +40,41 @@
 /* Phone: which pane is on screen. The single thing the modal changes at runtime. */
 .s3sync-hidden {
   display: none;
+}
+
+/* Deleted files modal (Undelete Design.md §6) — same layout as version history, plus a filter row,
+ * day headings, indented file rows, an image preview, and a column of options above the buttons
+ * (Obsidian's `.modal-button-container` is a row, which several option rows don't fit). */
+.s3sync-undelete-filter {
+  display: flex;
+  gap: var(--size-4-2);
+  padding: var(--size-4-2) var(--size-4-3);
+}
+
+.s3sync-undelete-search {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.s3sync-undelete-day {
+  padding: var(--size-4-3) var(--size-4-3) var(--size-4-1);
+}
+
+.s3sync-undelete-file {
+  padding-left: var(--size-4-8);
+}
+
+.s3sync-undelete-path {
+  color: var(--text-normal);
+  font-weight: var(--font-semibold);
+}
+
+.s3sync-undelete-image {
+  max-width: 100%;
+  height: auto;
+}
+
+.s3sync-undelete-actions {
+  flex-direction: column;
+  align-items: stretch;
 }
