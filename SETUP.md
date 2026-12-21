@@ -18,6 +18,10 @@ aws s3api put-public-access-block --bucket YOUR-VAULT-BUCKET \
 ```
 
 Optional: a lifecycle rule expiring *noncurrent* versions after ~90 days keeps versioning storage bounded.
+It also bounds **version history** and the older versions offered by **Deleted files** (undelete);
+a deleted file's *last* content is its current version, so it survives such a rule. Never add a rule
+that expires *current* versions or deletes `files/` objects: that makes deleted files unrecoverable
+(IMPLEMENTATION.md §4.12a).
 
 ## 2. Publish this tool repo
 

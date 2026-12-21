@@ -1,6 +1,6 @@
 # Undelete — recovering deleted files (design)
 
-> Status: **reviewed 2026-12-21, being implemented** (decisions in §13). Plugin-only, plus one pure helper in `packages/core`. No
+> Status: **implemented** (decisions in §13). As-built reference: IMPLEMENTATION.md §4.12a. Plugin-only, plus one pure helper in `packages/core`. No
 > protocol change, no new S3 writes, no IAM change. git-sync does not change. References like §2.9
 > point into [IMPLEMENTATION.md](IMPLEMENTATION.md).
 >
@@ -117,7 +117,7 @@ A path is listed when **all** of these hold:
 4. The path is not excluded on this device (`isExcluded`), so the modal never offers to restore a
    file the sync would refuse to push.
 
-There is one more kind of row, **"emptied"**: a live file of **0 bytes** (or whitespace only) whose
+There is one more kind of row, **"emptied"**: a live file of **0 bytes** whose
 S3 version list has an older, non-empty version. That is what is left when a placeholder note is
 created at the **same** path as the deleted one (§7.1, case B). The new empty version replaced the
 tombstone in the snapshot, so rules 1–3 can no longer see it. Finding these costs one

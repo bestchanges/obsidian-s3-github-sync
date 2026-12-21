@@ -15,6 +15,8 @@ import { canonicalKey } from "@vault-sync/core";
 import { S3FetchAdapter } from "./s3-fetch-adapter";
 import { SyncLogger } from "./logger";
 import { VersionHistoryModal } from "./history-modal";
+import { UndeleteModal } from "./undelete-modal";
+import { Undeleter, describeReport, type UndeleteHost, type UndeleteRow } from "./undelete";
 import { ForeignStateChoice, ForeignStateModal } from "./foreign-state-modal";
 import { buildStarterZip, deliverFile, safeVaultName } from "./starter";
 import { mobileModelFromUA } from "./device-id";
@@ -27,7 +29,7 @@ import {
   TOKEN_PLACEHOLDER,
   type McpConnection,
 } from "./mcp-info";
-import { decodeJsonGz, encodeJsonGz, readStoredVersions } from "@vault-sync/core";
+import { decodeJsonGz, deletedTime, encodeJsonGz, readStoredVersions } from "@vault-sync/core";
 
 interface Settings {
   bucket: string;
@@ -301,17 +303,36 @@ export default class S3SyncPlugin extends Plugin {
         return true;
       },
     });
+    // Undelete (Undelete Design.md §6): deleted files live on as tombstones + S3 object versions.
+    this.addCommand({
+      id: "restore-deleted-files",
+      name: "Restore deleted files…",
+      checkCallback: (checking: boolean) => {
+        if (!this.configured()) return false;
+        if (!checking) this.openDeletedFiles();
+        return true;
+      },
+    });
     // Mirror Sync's context-menu affordance on our own history (§4.12). `file-menu` is the public
     // hook; Obsidian's own "Open version history" is Sync-only and has no API to extend.
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile) => {
-        if (file instanceof TFolder && this.configured() && this.unloadable(file.path)) {
-          const unloaded = folderIsUnloaded(this.settings.unloadRules, file.path);
-          menu.addItem((item) =>
-            item
-              .setTitle(unloaded ? "Load onto this device (S3 sync)" : "Unload from this device (S3 sync)")
-              .setIcon(unloaded ? "lucide-cloud-download" : "lucide-cloud-off")
-              .onClick(() => void (unloaded ? this.loadFolder(file.path) : this.unloadFolder(file.path))));
+        if (file instanceof TFolder && this.configured()) {
+          if (this.unloadable(file.path)) {
+            const unloaded = folderIsUnloaded(this.settings.unloadRules, file.path);
+            menu.addItem((item) =>
+              item
+                .setTitle(unloaded ? "Load onto this device (S3 sync)" : "Unload from this device (S3 sync)")
+                .setIcon(unloaded ? "lucide-cloud-download" : "lucide-cloud-off")
+                .onClick(() => void (unloaded ? this.loadFolder(file.path) : this.unloadFolder(file.path))));
+          }
+          if (!this.engine?.isExcluded(file.path + "/")) {
+            menu.addItem((item) =>
+              item
+                .setTitle("Deleted files in this folder (S3 sync)")
+                .setIcon("lucide-archive-restore")
+                .onClick(() => this.openDeletedFiles(file.path === "/" ? undefined : file.path)));
+          }
           return;
         }
         if (!(file instanceof TFile) || !this.configured()) return;
@@ -338,6 +359,25 @@ export default class S3SyncPlugin extends Plugin {
           total: { description: "Return the revision count only" },
         },
         (params) => this.cliHistory(params),
+      );
+      this.registerCliHandler(
+        "vault-s3-sync:deleted",
+        "List files deleted from the vault that can be restored",
+        {
+          folder: { value: "<path>", description: "Only this folder and its subfolders" },
+          since: { value: "<YYYY-MM-DD>", description: "Only deletes on or after this date (default: last 90 days)" },
+          all: { description: "Every deleted file, however old" },
+        },
+        (params) => this.cliDeleted(params),
+      );
+      this.registerCliHandler(
+        "vault-s3-sync:undelete",
+        "Restore a deleted file at its original path",
+        {
+          path: { value: "<path>", description: "Vault-relative path of the deleted file" },
+          linked: { description: "Also restore deleted files the note links to" },
+        },
+        (params) => this.cliUndelete(params),
       );
     }
     this.addCommand({
@@ -809,6 +849,150 @@ export default class S3SyncPlugin extends Plugin {
       return `${when}  ${size}  ${v.versionId}${v.isLatest ? "  (current)" : ""}`;
     });
     return [path, ...lines].join("\n");
+  }
+
+  // -------------------------------------------------- undelete (Undelete Design.md)
+  private makeStorage(): S3FetchAdapter {
+    return new S3FetchAdapter({
+      bucket: this.settings.bucket,
+      region: this.settings.region,
+      accessKeyId: this.settings.accessKeyId,
+      secretAccessKey: this.settings.secretAccessKey,
+      prefix: this.settings.prefix,
+    });
+  }
+
+  private writerLabel(by: string): string {
+    if (by === this.settings.deviceId) return "this device";
+    if (by === "git-sync") return "GitHub (git-sync)";
+    return by;
+  }
+
+  /** The vault side of a restore. Writes go through the Vault API, so the metadata cache, open
+   * views and our own change tracking see ordinary create/modify/delete events; the push debounce
+   * then publishes them (decision §13.1 — no forced cycle). */
+  private undeleteHost(): UndeleteHost {
+    const vault = this.app.vault;
+    const toBuf = (b: Uint8Array) => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+    return {
+      storage: this.makeStorage(),
+      isExcluded: (p) => this.engine?.isExcluded(p) ?? false,
+      listLocal: () => vault.getFiles().map((f) => ({ path: f.path, ctime: f.stat.ctime, size: f.stat.size })),
+      readLocal: async (p) => {
+        try {
+          return new Uint8Array(await vault.adapter.readBinary(p));
+        } catch {
+          return null;
+        }
+      },
+      create: async (p, bytes) => {
+        const parts = p.split("/").slice(0, -1);
+        for (let i = 1; i <= parts.length; i++) {
+          const dir = parts.slice(0, i).join("/");
+          if (!(await vault.adapter.exists(dir))) await vault.createFolder(dir);
+        }
+        await vault.createBinary(p, toBuf(bytes));
+      },
+      overwrite: async (p, bytes) => {
+        const file = vault.getAbstractFileByPath(p);
+        if (file instanceof TFile) {
+          await this.recoverySnapshot(p);
+          await vault.modifyBinary(file, toBuf(bytes));
+        } else {
+          await vault.adapter.writeBinary(p, toBuf(bytes));
+        }
+      },
+      trash: async (p) => {
+        const file = vault.getAbstractFileByPath(p);
+        if (!(file instanceof TFile)) throw new Error("not in the vault index");
+        // Respects Settings → Files and links → Deleted files (system trash / .trash / permanent).
+        await this.app.fileManager.trashFile(file);
+      },
+      retarget: async (from, to) => {
+        const target = vault.getAbstractFileByPath(to);
+        if (!(target instanceof TFile)) return;
+        const leaves: import("obsidian").WorkspaceLeaf[] = [];
+        this.app.workspace.iterateAllLeaves((leaf) => {
+          if ((leaf.view as { file?: TFile | null }).file?.path === from) leaves.push(leaf);
+        });
+        for (const leaf of leaves) await leaf.openFile(target);
+      },
+      markDirty: (p) => {
+        this.engine?.markDirty(p);
+        this.noteLocalChange(p);
+      },
+      log: (level, msg) => this.logger.log(level, msg),
+    };
+  }
+
+  /** Deleted files modal (§6): settings button, command, folder menu. */
+  openDeletedFiles(folder?: string): void {
+    if (!this.configured()) {
+      new Notice("S3 Vault Sync: set the bucket and access keys first.");
+      return;
+    }
+    new UndeleteModal(this.app, {
+      undeleter: new Undeleter(this.undeleteHost()),
+      ...(folder ? { folder } : {}),
+      deviceLabel: (by) => this.writerLabel(by),
+      log: (level, msg) => this.logger.log(level, msg),
+    }).open();
+  }
+
+  /** `vault-s3-sync:deleted` — one line per deleted file: time, device, path. */
+  private async cliDeleted(params: Record<string, string>): Promise<string> {
+    if (!this.configured()) return "S3 Vault Sync is not configured.";
+    const { events } = await new Undeleter(this.undeleteHost()).load();
+    const folder = (params.folder ?? "").replace(/\/+$/, "");
+    const since = params.all === "true"
+      ? Number.NEGATIVE_INFINITY
+      : params.since
+        ? Date.parse(params.since)
+        : Date.now() - 90 * 24 * 3600 * 1000;
+    if (Number.isNaN(since)) return `Can't read --since ${params.since}; use YYYY-MM-DD.`;
+    const lines: string[] = [];
+    for (const ev of events) {
+      const t = deletedTime(ev);
+      if ((t ?? Number.NEGATIVE_INFINITY) < since) continue;
+      for (const f of ev.files) {
+        if (folder && f.path !== folder && !f.path.startsWith(folder + "/")) continue;
+        const when = f.at
+          ? f.at.replace("T", " ").slice(0, 19)
+          : f.before ? `before ${f.before.slice(0, 10)}` : "unknown time";
+        lines.push(`${when}  ${this.writerLabel(f.by)}  ${f.path}${f.emptied ? "  (emptied)" : ""}`);
+      }
+    }
+    return lines.length ? lines.join("\n") : "No deleted files.";
+  }
+
+  /** `vault-s3-sync:undelete --path <p> [--linked]` — the modal's defaults, without the modal: the
+   * latest version, empty placeholders elsewhere removed, placeholders with text kept. */
+  private async cliUndelete(params: Record<string, string>): Promise<string> {
+    if (!this.configured()) return "S3 Vault Sync is not configured.";
+    const path = (params.path ?? "").replace(/^\/+/, "");
+    if (!path) return "Pass --path <path> of the deleted file.";
+    const u = new Undeleter(this.undeleteHost());
+    const listing = await u.load();
+    let row: UndeleteRow | undefined;
+    for (const ev of listing.events) row ??= ev.files.find((f) => canonicalKey(f.path) === canonicalKey(path));
+    if (!row) return `${path} is not a deleted file. List them with vault-s3-sync:deleted.`;
+    const files = [{ path: row.path }];
+    if (params.linked === "true") {
+      const { restore } = await u.versions(row.path);
+      const bytes = restore ? await u.content(row.path, restore) : null;
+      if (bytes) {
+        const text = new TextDecoder().decode(bytes);
+        for (const l of u.linkedDeleted(row.path, text, listing)) files.push({ path: l.path });
+      }
+    }
+    const placeholders = await u.placeholders(row);
+    const report = await u.restore({
+      files,
+      removePlaceholders: placeholders
+        .filter((p) => p.blank && !p.samePath && p.local)
+        .map((p) => ({ path: p.path, replacedBy: row!.path })),
+    });
+    return describeReport(report);
   }
 
   // -------------------------------------------------- unload (Unload Design.md)
@@ -1754,6 +1938,13 @@ class S3SyncSettingTab extends PluginSettingTab {
       .setName("Verbose notifications")
       .setDesc("Show a notice after each sync cycle that transferred files (conflicts always notify).")
       .addToggle((t) => t.setValue(s.verbose).onChange(async (v) => { s.verbose = v; await save(); }));
+    new Setting(containerEl)
+      .setName("Deleted files")
+      .setDesc(
+        "Bring back files deleted on any device: preview, then restore at the original path. " +
+          "A note comes back with the deleted files it links to.",
+      )
+      .addButton((b) => b.setButtonText("Deleted files…").onClick(() => this.plugin.openDeletedFiles()));
     new Setting(containerEl)
       .setName("Resync everything")
       .setDesc("Forget the local cursor and reconcile the whole vault against S3 (union-merges overlaps, nothing lost). Use after moving devices or if state looks wrong.")

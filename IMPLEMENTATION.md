@@ -48,6 +48,7 @@ runner — the property that guarantees both legs merge the same way.
 | `packages/core/src/journal.ts` | CAS append, `listDeltasSince`, `foldDeltas`, `changedEntries`, snapshot read/write, `pruneDeltas`, gap detection. |
 | `packages/core/src/merge.ts` | Three-way union merge (`node-diff3`). **The** merge, shared by both legs. |
 | `packages/core/src/history.ts` | Per-file version history off the journal (`fileHistory`, `readFileHistory`, `readVersionContent`, `lineDiff`) — §2.9. |
+| `packages/core/src/undelete.ts` | Pure undelete helpers: `listDeletedFiles`, `groupDeleteEvents`, placeholder detection, `mergePlaceholderText`, link resolution, `restoredName` — §4.12a. |
 | `packages/core/src/hash.ts` | `contentHash` → `"md5:<hex>"` via `spark-md5` (pure JS). |
 | `packages/core/src/codec.ts` | gzip(JSON) via `pako`; text encode/decode. |
 | `packages/core/src/s3.ts` | `StorageAdapter` interface + `PreconditionFailedError`. |
@@ -68,7 +69,9 @@ runner — the property that guarantees both legs merge the same way.
 | `packages/obsidian-plugin/src/mcp-info.ts` | Reads the published `mcp.json`, builds per-client MCP configs, probes the endpoint (§4.15). |
 | `packages/obsidian-plugin/src/logger.ts` | `SyncLogger`: rotating on-disk log + per-device S3 shipping (§4.11). |
 | `packages/obsidian-plugin/src/history-modal.ts` | `VersionHistoryModal`: per-note revision list, diff, restore (§4.12). |
-| `packages/obsidian-plugin/styles.css` | Plugin stylesheet (version-history layout, §4.12). Auto-loaded by Obsidian; shipped through every channel. |
+| `packages/obsidian-plugin/src/undelete.ts` | `Undeleter`: list deleted files, versions, placeholders, restore — behind an `UndeleteHost`, no Obsidian imports (§4.12a). |
+| `packages/obsidian-plugin/src/undelete-modal.ts` | `UndeleteModal`: the *Deleted files* list, preview and restore options (§4.12a). |
+| `packages/obsidian-plugin/styles.css` | Plugin stylesheet (version-history and Deleted-files layout, §4.12, §4.12a). Auto-loaded by Obsidian; shipped through every channel. |
 | `packages/obsidian-plugin/src/starter.ts` | In-memory zip (`fflate`) + cross-platform delivery for the starter-vault export. |
 | `packages/mcp-server/` | Optional third client: remote MCP server on Lambda (stateless, bearer-auth POC). Module map + behavior: its `README.md`; rationale: [[MCP Server Design.md\|MCP Server Design.md]]. |
 | `templates/s3-sync.yml` | The Actions workflow the content repo installs. |
@@ -179,6 +182,9 @@ every run). Sync runs are far more frequent than that, and a fresher snapshot bu
 clients always fold `snapshot ⊕ newer deltas`, so a stale snapshot just means a few more ~300 B
 deltas to fold. Skipping compaction also skips pruning, which simply waits for the next rebuild.
 
+Tombstones are **never** dropped from the snapshot: they are the list of deleted files that undelete
+reads (§4.12a). Any future snapshot GC must keep them or give undelete another source first.
+
 ## 2.6 Union merge (`merge.ts`)
 
 `unionMerge(base, ours, theirs)` → `{ text, hadConflicts }`. Fast-paths equal/one-sided cases, then
@@ -268,7 +274,7 @@ free, because S3's ETag is the content MD5 for plain PUTs — the same `hash` th
 >   old key, and the journal still records the rename, but the panel does not follow it.
 > - **Deletes are not shown.** The protocol tombstones in the journal and never issues
 >   `DeleteObject` (§2.8), so there is no delete marker to list. Recovering a deleted file is a
->   separate feature, not part of this panel — proposed in [Undelete Design.md](Undelete%20Design.md).
+>   separate feature, not part of this panel — see §4.12a and [Undelete Design.md](Undelete%20Design.md).
 >
 > Neither costs attribution, because there is none to lose: `rev` and `by` are dropped from the UI
 > deliberately. In a single-user vault the writer is always the same person, and a revision number is
@@ -1207,6 +1213,45 @@ restoring a version. The restore path uses it too, so an unwanted restore is und
 > File-recovery snapshots are **device-local, `.md`/`.canvas` only, and never sync** — they are a
 > local backstop, not a substitute for the journal or S3 object versions.
 
+## 4.12a Deleted files — undelete (`undelete.ts`, `undelete-modal.ts`)
+
+Design and review decisions: [Undelete Design.md](Undelete%20Design.md). Nothing in the protocol
+changes and nothing extra is stored: a delete is a journal tombstone, the snapshot keeps tombstones
+forever (`foldDeltas` copies them with `rev`/`by`/`at`), and no client calls `DeleteObject` on
+`files/`, so the latest S3 version of a deleted file **is** its last content (§2.8, §2.9).
+
+- **List** — `loadRemoteState` (snapshot ⊕ newer deltas), then `listDeletedFiles`: tombstones without
+  `renamedTo`, whose canonical key has no live entry, not excluded on this device. Plus **"emptied"**
+  rows: live 0-byte files whose S3 version list has an older non-empty version (an empty placeholder
+  took the deleted file's own path). `groupDeleteEvents` groups by rev and joins same-device events
+  within `UNDELETE_EVENT_GAP_MS` (60 s). The modal shows the last 90 days, *Show older* for the rest.
+- **Detail** — `ListObjectVersions` of the path (falls back to a plain GET without
+  `s3:ListBucketVersions`), the content pinned by `versionId` and checked against an MD5 ETag, a text
+  or image preview, a version picker, **linked deleted files** (links/embeds in the note resolved like
+  Obsidian does: exact, relative, shortest basename — ticked by default), and **placeholders**.
+- **Placeholders** — a file with the deleted file's name, created strictly after the delete (local
+  `ctime`, or the oldest S3 version for one only in the cloud). Empty in another folder → *remove*
+  (ticked); empty at the same path → restore writes over it; with text → kept, or its text is moved to
+  the end of the restored note (missing frontmatter keys added, the original's values win) and it is
+  removed. A removal goes through `fileManager.trashFile`, so it respects the user's trash setting and
+  writes an ordinary tombstone (the placeholder is itself restorable). Tabs showing the placeholder
+  are switched to the restored note first.
+- **Restore** — `vault.createBinary` at the original path (folders created), or `modifyBinary` over
+  an empty file. A different, non-empty file at the path → `<name> (restored YYYY-MM-DD).<ext>`.
+  Identical bytes already there → reported, nothing written. Originals are written before any merge or
+  removal, so a failure can leave an extra placeholder but never loses the original. **No cycle is
+  forced**: the vault events mark the paths dirty and the push debounce (§4.4) publishes them; files
+  restored together are written back to back and usually land in one delta.
+- **Entry points** — settings *Deleted files…*, command *Restore deleted files…*, folder menu *Deleted
+  files in this folder (S3 sync)*, CLI `vault-s3-sync:deleted [--folder] [--since|--all]` and
+  `vault-s3-sync:undelete --path <p> [--linked]` (the modal's defaults, without the modal).
+
+> [!warning] Undelete lasts as long as the S3 object versions
+> Today the bucket has no lifecycle rule. A `NoncurrentVersionExpiration` rule would keep each deleted
+> file's last content (it is the *current* version) but drop older ones; a rule expiring current
+> versions would make deleted files unrecoverable. Anything that ever removes tombstones from the
+> snapshot (compaction GC) must account for undelete first (§2.5).
+
 ## 4.13 `minAppVersion` policy
 
 `manifest.json` declares **`minAppVersion: 1.12.2`**. Obsidian refuses to load a plugin whose
@@ -1556,7 +1601,8 @@ The two legs must agree exactly: if one syncs a file the other tombstones, they 
 | Open editor shows stale text after a pull, then reverts it | pulled notes go through `Vault.modifyBinary` so open views refresh (§4.8) — the raw adapter silently left stale buffers alive |
 | Version history empty / AccessDenied | the S3 user needs `s3:ListBucketVersions` (§2.9) — re-run `02-create-user.sh` |
 | Wrong content in one note (bad merge, unwanted edit, remote clobber) | **Version history** (§4.12): pick a revision, diff it, restore — attributed by device and rev |
-| Note deleted / renamed unexpectedly | Version history follows renames and shows the tombstone with its writing device; restore the revision before it |
+| Note deleted unexpectedly (with its attachments) | **Deleted files** (§4.12a): settings button / command / folder menu; restores the note with the deleted files it links to, and removes an empty note created by clicking a link to it |
+| Note renamed unexpectedly | Version history of the old path's object still holds the pre-rename versions (§2.9) |
 | Local bytes lost that were never pushed | Obsidian **File recovery** snapshot taken before every sync overwrite (§4.12) — device-local, `.md`/`.canvas` |
 
 ---
@@ -1610,6 +1656,9 @@ The two legs must agree exactly: if one syncs a file the other tombstones, they 
 | History preview cap | 2 MB (larger → metadata only) | `PREVIEW_MAX_BYTES` (history-modal.ts) |
 | Journal history scan (**not** the UI path, §2.9): batch / versions / quiet / ceiling | 200 / 100 / 2 batches / 1500 deltas | `DEFAULT_CHUNK`, `DEFAULT_LIMIT`, `DEFAULT_QUIET_CHUNKS`, `DEFAULT_MAX_SCAN` (history.ts) |
 | History binary sniff | NUL byte in first 8 KB | history-modal.ts |
+| Undelete event join gap | 60 s, same device | `UNDELETE_EVENT_GAP_MS` (core undelete.ts) |
+| Deleted files default window | 90 days (older behind *Show older*) | `WINDOW_DAYS` (undelete-modal.ts) |
+| Placeholder "blank" test | whitespace only, ≤ 4 KB | `isBlankContent` (core undelete.ts) |
 
 ---
 

@@ -359,7 +359,7 @@ async function bytesEqual(a: Uint8Array, b: Uint8Array): Promise<boolean> {
   return true;
 }
 
-function renderPlain(parent: HTMLElement, text: string): void {
+export function renderPlain(parent: HTMLElement, text: string): void {
   for (const line of text.split("\n")) {
     parent.createDiv({ cls: "diff-line", text: line === "" ? " " : line });
   }
@@ -383,11 +383,11 @@ function renderDiff(parent: HTMLElement, lines: DiffLine[]): void {
 
 /** Local-time, locale-aware stamp. Obsidian's bundled moment is exported as a namespace (not
  * callable under our tsconfig), and Date does the job without the dependency. */
-function formatWhen(at: Date): string {
+export function formatWhen(at: Date): string {
   return Number.isNaN(at.getTime()) ? "unknown" : at.toLocaleString();
 }
 
-function formatBytes(n: number): string {
+export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
