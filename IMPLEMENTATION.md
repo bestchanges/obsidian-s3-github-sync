@@ -268,7 +268,7 @@ free, because S3's ETag is the content MD5 for plain PUTs — the same `hash` th
 >   old key, and the journal still records the rename, but the panel does not follow it.
 > - **Deletes are not shown.** The protocol tombstones in the journal and never issues
 >   `DeleteObject` (§2.8), so there is no delete marker to list. Recovering a deleted file is a
->   separate feature, not part of this panel.
+>   separate feature, not part of this panel — proposed in [Undelete Design.md](Undelete%20Design.md).
 >
 > Neither costs attribution, because there is none to lose: `rev` and `by` are dropped from the UI
 > deliberately. In a single-user vault the writer is always the same person, and a revision number is
